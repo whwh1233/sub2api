@@ -59,7 +59,9 @@ func (d *PgDumper) Dump(ctx context.Context) (io.ReadCloser, error) {
 		"--no-acl",
 		"--clean",
 		"--if-exists",
-		"--exclude-table-data=" + service.BackupExcludedAuditEventTable,
+	}
+	for _, table := range service.BackupExcludedTableData() {
+		args = append(args, "--exclude-table-data="+table)
 	}
 
 	commandContext := d.commandContext

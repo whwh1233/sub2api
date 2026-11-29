@@ -27,8 +27,9 @@ import (
 
 const (
 	// BackupExcludedAuditEventTable keeps schema but omits prompt-audit history.
-	// Usage records, balances and all other table data remain included.
 	BackupExcludedAuditEventTable = "public.prompt_audit_events"
+	// BackupExcludedUsageLogTable keeps schema but omits per-request usage history.
+	BackupExcludedUsageLogTable = "public.usage_logs"
 
 	settingKeyBackupS3Config = "backup_s3_config"
 	settingKeyBackupSchedule = "backup_schedule"
@@ -601,6 +602,40 @@ func (s *BackupService) runScheduledBackup() {
 
 // CreateBackup 创建全量数据库备份并上传到 S3。
 // expireDays: 备份过期天数，0=永不过期，默认14天
+// backupExcludedTableData lists tables whose schema is dumped but whose rows
+// are not. Backups keep only key business data (users, balances, API keys,
+// accounts, groups, channels, pricing, settings, payments, redeem codes,
+// subscriptions, admin audit logs and dashboard rollups) so they stay small
+// enough for the configured object storage. High-volume history is omitted:
+// prompt audit, per-request usage, billing dedup, ops logs/metrics and the
+// scheduler outbox. billing_usage_entries references usage_logs, so its rows
+// must be excluded together to keep restores consistent. Use a deny list so
+// tables added by future migrations are backed up by default.
+var backupExcludedTableData = []string{
+	BackupExcludedAuditEventTable,
+	"public.prompt_audit_jobs",
+	BackupExcludedUsageLogTable,
+	"public.billing_usage_entries",
+	"public.usage_billing_dedup",
+	"public.usage_billing_dedup_archive",
+	"public.ops_system_logs",
+	"public.ops_error_logs",
+	"public.ops_rpm_metrics",
+	"public.ops_rpm_coverage",
+	"public.ops_group_log_minute_metrics",
+	"public.ops_group_minute_metrics",
+	"public.ops_system_metrics",
+	"public.ops_metrics_hourly",
+	"public.ops_system_log_cleanup_audits",
+	"public.scheduler_outbox",
+}
+
+// BackupExcludedTableData returns a copy of the tables whose rows are omitted
+// from database backups.
+func BackupExcludedTableData() []string {
+	return append([]string(nil), backupExcludedTableData...)
+}
+
 func (s *BackupService) CreateBackup(ctx context.Context, triggeredBy string, expireDays int) (*BackupRecord, error) {
 	return s.createBackup(ctx, triggeredBy, expireDays, nil)
 }
@@ -647,7 +682,7 @@ func (s *BackupService) createBackup(ctx context.Context, triggeredBy string, ex
 	}
 
 	record := &BackupRecord{
-		ExcludedTableData: []string{BackupExcludedAuditEventTable},
+		ExcludedTableData: BackupExcludedTableData(),
 		ID:                backupID,
 		Status:            "running",
 		BackupType:        "postgres",
@@ -737,7 +772,7 @@ func (s *BackupService) StartBackup(ctx context.Context, triggeredBy string, exp
 	}
 
 	record := &BackupRecord{
-		ExcludedTableData: []string{BackupExcludedAuditEventTable},
+		ExcludedTableData: BackupExcludedTableData(),
 		ID:                backupID,
 		Status:            "running",
 		BackupType:        "postgres",

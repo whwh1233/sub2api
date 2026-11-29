@@ -232,13 +232,18 @@ old-process shutdown record from a new-process startup failure.
 
 ## 9. Rollback and cleanup
 
-Production backup scope (user instruction, 2026-10-10): retain the complete schema
-and all table data except `public.prompt_audit_events` rows. Use
-`--exclude-table-data=public.prompt_audit_events`, never `--exclude-table`, so the
-audit table and its constraints/indexes still restore. Users, balances, usage and
-billing records, settings, accounts, groups and audit jobs remain complete. This
-is not a ten-minute development sample. Audit history is intentionally unavailable
-after restoring this backup; do not call it an unqualified full-data backup.
+Production backup scope (user instruction, 2026-11-29, superseding 2026-10-10):
+dump the complete schema but keep table data for key business tables only. Data
+of high-volume history tables (prompt audit events/jobs, `usage_logs` plus the
+dependent `billing_usage_entries`, usage billing dedup, ops logs/metrics, the
+scheduler outbox) is excluded with `--exclude-table-data`, never
+`--exclude-table`, so every table and its constraints/indexes still restore. The
+authoritative list is `backupExcludedTableData` in
+`backend/internal/service/backup_service.go`. Users, balances, keys, accounts,
+groups, channels, pricing, settings, payments and subscriptions remain complete.
+Usage, audit and ops history are intentionally empty after restoring this backup;
+do not call it an unqualified full-data backup. In November 2026 the key data was
+roughly 150 MB uncompressed, versus a 427 GB database.
 
 The October production database reached approximately 106 GiB, with audit events
 accounting for about 89 GiB. Scheduled backups using the 16 GiB `/tmp` tmpfs

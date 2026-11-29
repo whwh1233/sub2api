@@ -49,13 +49,19 @@ HTML root page plus its referenced JavaScript and CSS assets as described in
 
 ## Production Backup Scope
 
-As explicitly requested on 2026-10-10, production PostgreSQL backups (manual and
-scheduled) exclude **data only** from `public.prompt_audit_events`. Preserve its
-schema and preserve all data in every other table, including users/balances,
-usage records, billing records, accounts, groups, settings, and audit jobs.
-Include audit-event history only if the user explicitly requests it again.
+As explicitly requested on 2026-11-29 (superseding the 2026-10-10 rule),
+production PostgreSQL backups (manual and scheduled) keep **key business data
+only**. The complete schema is always dumped; only table *data* is excluded, via
+`--exclude-table-data`, for the high-volume history tables listed in
+`backupExcludedTableData` (`backend/internal/service/backup_service.go`):
+prompt audit events/jobs, `usage_logs` (and `billing_usage_entries`, which
+references it), usage billing dedup, ops logs/metrics, and the scheduler outbox.
+All other tables (users/balances, API keys, accounts, groups, channels, pricing,
+settings, payments, redeem codes, subscriptions, admin audit logs, dashboard
+rollups) keep full data. The list is a deny list so new tables are backed up by
+default. Do not re-add usage records or audit history unless the user explicitly
+asks. Restoring such a backup leaves usage, audit and ops history empty.
 This production backup policy is separate from the ten-minute development sample.
-Restoring a backup with this exclusion leaves audit-event history empty.
 
 ## Production Release Confirmation
 

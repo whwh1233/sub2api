@@ -87,6 +87,8 @@ export default {
       scopeDescription: 'New backups include users, balances, usage records and other business data. Prompt audit records are excluded; their table schema is retained.',
       auditDataExcluded: 'Prompt audit records excluded',
       restoreWithoutAuditConfirm: 'Restore this backup? This will overwrite the current database and leave prompt audit records empty.',
+      keyDataOnly: 'Key data only (no usage records, audit records or ops logs)',
+      restoreKeyDataOnlyConfirm: 'Restore this backup? This will overwrite the current database. Users, balances, keys, accounts, groups and settings are restored, but usage records, prompt audit records and ops logs will be empty.',
       s3: {
         title: 'S3 Storage Configuration',
         description: 'Configure S3-compatible storage (supports Cloudflare R2)',

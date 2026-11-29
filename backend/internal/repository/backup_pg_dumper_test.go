@@ -11,6 +11,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,11 +53,19 @@ func TestPgDumperHoldsMigrationLockThroughReaderClose(t *testing.T) {
 		commandCreated = true
 		require.Equal(t, "pg_dump", name)
 		require.Contains(t, args, "--clean")
-		require.Contains(t, args, "--exclude-table-data=public.prompt_audit_events")
+		var excluded []string
 		for _, arg := range args {
 			if strings.HasPrefix(arg, "--exclude") {
-				require.Equal(t, "--exclude-table-data=public.prompt_audit_events", arg, "preserve schema and all other data")
+				require.True(t, strings.HasPrefix(arg, "--exclude-table-data="), "only table data may be excluded; schema must stay: %s", arg)
+				excluded = append(excluded, strings.TrimPrefix(arg, "--exclude-table-data="))
 			}
+		}
+		require.Equal(t, service.BackupExcludedTableData(), excluded)
+		for _, table := range []string{"public.prompt_audit_events", "public.prompt_audit_jobs", "public.usage_logs", "public.billing_usage_entries", "public.usage_billing_dedup", "public.ops_system_logs"} {
+			require.Contains(t, excluded, table)
+		}
+		for _, table := range []string{"public.users", "public.api_keys", "public.accounts", "public.groups", "public.settings", "public.redeem_codes", "public.payment_orders", "public.ops_alert_rules", "public.usage_dashboard_daily"} {
+			require.NotContains(t, excluded, table, "key business data must stay in backups")
 		}
 		require.NoError(t, mock.ExpectationsWereMet(), "migration lock must be acquired before pg_dump is created")
 		return exec.CommandContext(ctx, "sh", "-c", "printf backup-data")

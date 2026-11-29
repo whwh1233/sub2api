@@ -87,6 +87,8 @@ export default {
       scopeDescription: '新备份保留用户、余额、使用记录及其他业务数据；提示词审计记录不备份，表结构保留。',
       auditDataExcluded: '不含提示词审计记录',
       restoreWithoutAuditConfirm: '确定要从此备份恢复吗？这将覆盖当前数据库，提示词审计记录将为空。',
+      keyDataOnly: '仅含关键数据（不含使用记录、审计记录、运维日志）',
+      restoreKeyDataOnlyConfirm: '确定要从此备份恢复吗？这将覆盖当前数据库。用户、余额、密钥、账号、分组和设置会恢复，但使用记录、提示词审计记录和运维日志都将为空。',
       s3: {
         title: 'S3 存储配置',
         description: '配置 S3 兼容存储（支持 Cloudflare R2）',

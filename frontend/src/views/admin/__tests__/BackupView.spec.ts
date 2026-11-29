@@ -124,6 +124,21 @@ describe('admin BackupView', () => {
     expect(confirm).toHaveBeenCalledWith('admin.backup.restoreWithoutAuditConfirm')
   })
 
+  it('marks key-data-only backups and warns that history will be empty on restore', async () => {
+    listBackups.mockResolvedValue({ items: [
+      { ...baseRecord('key-data'), excluded_table_data: ['public.prompt_audit_events', 'public.prompt_audit_jobs', 'public.usage_logs'] },
+    ] })
+    const wrapper = mountBackupView()
+    await flushPromises()
+    const row = wrapper.findAll('tbody tr')[0]
+    expect(row.find('[data-testid="backup-key-data-only"]').text()).toBe('admin.backup.keyDataOnly')
+    expect(row.find('[data-testid="backup-audit-excluded"]').exists()).toBe(false)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const restore = row.findAll('button').find(button => button.text() === 'admin.backup.actions.restore')!
+    await restore.trigger('click')
+    expect(confirm).toHaveBeenCalledWith('admin.backup.restoreKeyDataOnlyConfirm')
+  })
+
   it.each(['backup', 'restore'])('does not resume %s polling after navigation during initial loading', async (operation) => {
     vi.useFakeTimers()
     let finish!: (value: object) => void
