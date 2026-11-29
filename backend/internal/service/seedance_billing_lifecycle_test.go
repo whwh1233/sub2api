@@ -113,24 +113,54 @@ func (r *fakeSeedanceRepo) MarkSeedanceTaskStuck(_ context.Context, id int64, la
 	return nil
 }
 
+// FinalizeSeedanceHold mirrors the SQL: the conditional row transition runs
+// first; a mismatch moves no money.
 func (r *fakeSeedanceRepo) FinalizeSeedanceHold(_ context.Context, cmd *SeedanceFinalizeCommand) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.finalErr != nil {
 		return false, r.finalErr
 	}
+	var row *SeedanceTask
+	for _, t := range r.tasks {
+		if t.HoldID == cmd.HoldID && t.Status == cmd.ExpectedStatus {
+			row = t
+		}
+	}
+	if row == nil {
+		return false, ErrSeedanceTaskStateChanged
+	}
+	row.Status, row.ActualCost = cmd.TaskStatus, cmd.ActualCost
 	applied := !r.finalKeys[cmd.HoldID]
 	r.finalKeys[cmd.HoldID] = true
 	if applied {
 		r.finalized = append(r.finalized, *cmd)
 		r.frozen -= cmd.Amount
 	}
-	for _, t := range r.tasks {
-		if t.HoldID == cmd.HoldID && (t.Status == SeedanceTaskStatusPending || t.Status == SeedanceTaskStatusReserving) && cmd.TaskStatus != "" {
-			t.Status, t.ActualCost = cmd.TaskStatus, cmd.ActualCost
+	return applied, nil
+}
+
+func (r *fakeSeedanceRepo) GetSeedanceTaskByID(_ context.Context, id int64) (*SeedanceTask, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if t := r.tasks[id]; t != nil {
+		cp := *t
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+func (r *fakeSeedanceRepo) ListSeedanceTasksByStatus(_ context.Context, status string, limit int) ([]*SeedanceTask, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*SeedanceTask
+	for id := int64(1); id <= r.nextID && len(out) < limit; id++ {
+		if t := r.tasks[id]; t != nil && t.Status == status {
+			cp := *t
+			out = append(out, &cp)
 		}
 	}
-	return applied, nil
+	return out, nil
 }
 
 func (r *fakeSeedanceRepo) task(id int64) SeedanceTask {
@@ -171,18 +201,19 @@ func (d *fakeUsageDedup) record(_ context.Context, in *OpenAIRecordUsageInput) e
 }
 
 type seedanceTestEnv struct {
-	svc      *SeedanceBillingService
-	repo     *fakeSeedanceRepo
-	usage    *fakeUsageDedup
-	statuses []*SeedanceStatusInfo
-	codes    []int
-	now      time.Time
-	apiKey   *APIKey
-	keyErr   error
+	svc        *SeedanceBillingService
+	repo       *fakeSeedanceRepo
+	usage      *fakeUsageDedup
+	statuses   []*SeedanceStatusInfo
+	codes      []int
+	now        time.Time
+	apiKey     *APIKey
+	keyErr     error
+	multiplier float64
 }
 
 func newSeedanceTestEnv() *seedanceTestEnv {
-	env := &seedanceTestEnv{repo: newFakeSeedanceRepo(), usage: &fakeUsageDedup{charged: map[string]string{}}, now: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)}
+	env := &seedanceTestEnv{repo: newFakeSeedanceRepo(), usage: &fakeUsageDedup{charged: map[string]string{}}, now: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC), multiplier: 1}
 	gid := int64(59)
 	env.apiKey = &APIKey{ID: 11, UserID: 7, User: &User{ID: 7}, GroupID: &gid, Group: &Group{ID: gid}}
 	env.svc = &SeedanceBillingService{
@@ -211,16 +242,22 @@ func newSeedanceTestEnv() *seedanceTestEnv {
 		},
 		recordUsage: func(ctx context.Context, in *OpenAIRecordUsageInput) error { return env.usage.record(ctx, in) },
 		// Only the -1080p sibling and the raw 720p name are priced (per token).
-		priceTokens: func(_ context.Context, _ *APIKey, model string, tokens int) (float64, error) {
+		priceTokens: func(_ context.Context, _ *APIKey, model string, tokens int) (float64, float64, error) {
+			var p float64
 			switch model {
 			case "seedance-2.5-1080p":
-				return float64(tokens) * 53.35e-6, nil
+				p = 53.35e-6
 			case "seedance-2.5-720p":
-				return float64(tokens) * 43.44e-6, nil
-			case "free":
-				return 0, nil
+				p = 43.44e-6
+			case "free", "zero-1080p", "free-1080p":
+				p = 0
+			case "zero":
+				p = 40e-6
+			default:
+				return 0, 0, ErrSeedanceHoldUnpriced
 			}
-			return 0, ErrSeedanceHoldUnpriced
+			base := float64(tokens) * p
+			return base, base * env.multiplier, nil
 		},
 	}
 	return env
@@ -251,7 +288,7 @@ func TestSeedanceReserveCreateHoldEstimateAndReservingRow(t *testing.T) {
 	row := env.repo.task(1)
 	require.Equal(t, SeedanceTaskStatusReserving, row.Status, "row inserted with the hold")
 	require.Equal(t, "reserving:"+hold.ID, row.TaskKey)
-	require.Equal(t, env.now.Add(10*time.Minute), row.NextPollAt)
+	require.Equal(t, env.now.Add(30*time.Minute), row.NextPollAt, "released only well beyond the forward timeout")
 
 	hold = env.reserve(t, GrokMediaRequestInfo{Model: "seedance-2.5-720p"})
 	require.Equal(t, "seedance-2.5-1080p", hold.BillingModel, "missing resolution estimated as 1080p")
@@ -277,11 +314,11 @@ func TestSeedanceCrashedReservationIsReleasedByPoller(t *testing.T) {
 	env := newSeedanceTestEnv()
 	hold := env.reserve(t, GrokMediaRequestInfo{Model: "seedance-2.5-720p", Resolution: "720p"})
 	// Process dies during forwarding: no RegisterTask, no ReleaseUncommittedHold.
-	env.advance(5 * time.Minute)
+	env.advance(20 * time.Minute)
 	env.svc.PollOnce(context.Background())
 	require.Empty(t, env.repo.finalized, "not before the reserving cutoff")
 
-	env.advance(6 * time.Minute)
+	env.advance(11 * time.Minute)
 	env.svc.PollOnce(context.Background())
 	require.Len(t, env.repo.finalized, 1)
 	require.Equal(t, hold.Amount, env.repo.finalized[0].Amount)
@@ -297,7 +334,7 @@ func TestSeedanceFailedUncommittedReleaseIsRetriedByPoller(t *testing.T) {
 	env.svc.ReleaseUncommittedHold(context.Background(), hold)
 	require.Equal(t, SeedanceTaskStatusReserving, env.repo.task(1).Status)
 	env.repo.finalErr = nil
-	env.advance(11 * time.Minute)
+	env.advance(31 * time.Minute)
 	env.svc.PollOnce(context.Background())
 	require.Equal(t, SeedanceTaskStatusReleased, env.repo.task(1).Status)
 	require.Zero(t, env.repo.frozen)
@@ -337,7 +374,7 @@ func TestSeedanceCaptureRacingSettleChargesExactlyOnce(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(2)
-		go func() { defer wg.Done(); a := task; _ = env.svc.settle(context.Background(), &a, info) }()
+		go func() { defer wg.Done(); a := task; _ = env.svc.settle(context.Background(), &a, info, true) }()
 		go func() { defer wg.Done(); a := task; _ = env.svc.capture(context.Background(), &a, "race") }()
 	}
 	wg.Wait()
@@ -376,7 +413,9 @@ func TestSeedanceTransientPricingErrorDoesNotCapture(t *testing.T) {
 	env := newSeedanceTestEnv()
 	hold := env.createTask(t)
 	price := env.svc.priceTokens
-	env.svc.priceTokens = func(context.Context, *APIKey, string, int) (float64, error) { return 0, errors.New("resolver hiccup") }
+	env.svc.priceTokens = func(context.Context, *APIKey, string, int) (float64, float64, error) {
+		return 0, 0, errors.New("resolver hiccup")
+	}
 	env.statuses = []*SeedanceStatusInfo{{Status: "succeeded", Resolution: "720p", TotalTokens: 83505}}
 	for i := 0; i < 2; i++ {
 		env.advance(3 * time.Minute)
@@ -393,8 +432,8 @@ func TestSeedanceTransientPricingErrorDoesNotCapture(t *testing.T) {
 
 	env2 := newSeedanceTestEnv()
 	hold = env2.createTask(t)
-	env2.svc.priceTokens = func(_ context.Context, _ *APIKey, model string, _ int) (float64, error) {
-		return 0, ErrSeedanceHoldUnpriced
+	env2.svc.priceTokens = func(context.Context, *APIKey, string, int) (float64, float64, error) {
+		return 0, 0, ErrSeedanceHoldUnpriced
 	}
 	env2.statuses = []*SeedanceStatusInfo{{Status: "succeeded", Resolution: "720p", TotalTokens: 83505}}
 	for i := 0; i < 3; i++ {
@@ -550,4 +589,123 @@ func TestSeedanceAppliesToBalanceModeOnly(t *testing.T) {
 	subKey := *env.apiKey
 	subKey.Group = &Group{ID: 59, SubscriptionType: SubscriptionTypeSubscription}
 	require.False(t, env.svc.AppliesTo(&subKey, &UserSubscription{ID: 1}))
+}
+
+// --- round 2 ---
+
+func TestSeedanceReservingReleaseNeverRefundsAnActivatedTask(t *testing.T) {
+	env := newSeedanceTestEnv()
+	hold := env.reserve(t, GrokMediaRequestInfo{Model: "seedance-2.5-720p", Resolution: "720p"})
+	env.advance(31 * time.Minute)
+	// The poller claimed the reserving row, then the slow create was accepted
+	// and activated before the poller's release ran.
+	claimed, err := env.repo.ClaimDueSeedanceTasks(context.Background(), env.now, 5, seedancePollLease)
+	require.NoError(t, err)
+	require.Len(t, claimed, 1)
+	require.NoError(t, env.svc.RegisterTask(context.Background(), hold, "seedance:late", &Account{ID: 574}, "doubao", "seedance-2.5-720p"))
+	env.svc.pollTask(context.Background(), claimed[0])
+	require.Empty(t, env.repo.finalized, "no refund for an activated task")
+	require.Equal(t, SeedanceTaskStatusPending, env.repo.task(1).Status)
+	require.InDelta(t, hold.Amount, env.repo.frozen, 1e-9, "hold stays frozen for settlement")
+}
+
+func TestSeedanceClientPollsDoNotCountPricingFailures(t *testing.T) {
+	env := newSeedanceTestEnv()
+	env.createTask(t)
+	env.svc.priceTokens = func(context.Context, *APIKey, string, int) (float64, float64, error) {
+		return 0, 0, errors.New("outage")
+	}
+	task := env.repo.task(1)
+	info := &SeedanceStatusInfo{Status: "succeeded", Resolution: "720p", TotalTokens: 83505}
+	for i := 0; i < 10; i++ {
+		cp := env.repo.task(1)
+		require.ErrorIs(t, env.svc.settle(context.Background(), &cp, info, false), errSeedanceRetryLater)
+	}
+	require.Zero(t, env.repo.task(1).PriceFailCount, "client polls never increment")
+	require.Empty(t, env.usage.charges)
+	_ = task
+
+	// Even poller failures must span >= 5 minutes before capturing.
+	for i := 0; i < 5; i++ {
+		cp := env.repo.task(1)
+		cp.Attempts = 1
+		env.advance(10 * time.Second)
+		_ = env.svc.settle(context.Background(), &cp, info, true)
+		env.repo.mu.Lock()
+		env.repo.tasks[1].PriceFailCount = cp.PriceFailCount
+		env.repo.mu.Unlock()
+	}
+	require.Empty(t, env.usage.charges, "fast failures inside 5 minutes do not capture")
+	env.advance(5 * time.Minute)
+	cp := env.repo.task(1)
+	require.NoError(t, env.svc.settle(context.Background(), &cp, info, true))
+	require.Len(t, env.usage.charges, 1, "persistent pricing outage finally captures")
+}
+
+func TestSeedanceZeroPricedSiblingDoesNotShadowPricedModel(t *testing.T) {
+	env := newSeedanceTestEnv()
+	// "zero-1080p" resolves with price 0, base model "zero" is priced.
+	model, priced := env.svc.resolveBillingModel(context.Background(), env.apiKey, "zero", "1080p")
+	require.True(t, priced)
+	require.Equal(t, "zero", model, "unpriced 0 sibling must not win")
+	hold := env.reserve(t, GrokMediaRequestInfo{Model: "zero", Resolution: "1080p"})
+	require.Positive(t, hold.Amount)
+
+	// Truly free model: no hold, legacy billing (not 403).
+	h, err := env.svc.ReserveCreateHold(context.Background(), env.apiKey, GrokMediaRequestInfo{Model: "free", Resolution: "1080p"})
+	require.NoError(t, err)
+	require.Nil(t, h)
+
+	// Rate multiplier 0 on a priced model: priced, zero estimate, no hold.
+	env.multiplier = 0
+	h, err = env.svc.ReserveCreateHold(context.Background(), env.apiKey, GrokMediaRequestInfo{Model: "seedance-2.5-720p", Resolution: "720p"})
+	require.NoError(t, err)
+	require.Nil(t, h)
+}
+
+func TestSeedanceReservingReleaseFailingPast48hMarksStuck(t *testing.T) {
+	env := newSeedanceTestEnv()
+	env.reserve(t, GrokMediaRequestInfo{Model: "seedance-2.5-720p", Resolution: "720p"})
+	env.repo.finalErr = errors.New("user deleted")
+	env.advance(49 * time.Hour)
+	env.svc.PollOnce(context.Background())
+	require.Equal(t, SeedanceTaskStatusStuck, env.repo.task(1).Status)
+}
+
+func TestSeedanceAdminResolveStuckTaskExactlyOnce(t *testing.T) {
+	for _, action := range []string{SeedanceResolveRelease, SeedanceResolveCapture} {
+		t.Run(action, func(t *testing.T) {
+			env := newSeedanceTestEnv()
+			hold := env.createTask(t)
+			require.NoError(t, env.repo.MarkSeedanceTaskStuck(context.Background(), 1, "manual"))
+			env.svc.ReportStuck(context.Background())
+
+			stuck, err := env.svc.ListTasksByStatus(context.Background(), SeedanceTaskStatusStuck, 0)
+			require.NoError(t, err)
+			require.Len(t, stuck, 1)
+
+			var wg sync.WaitGroup
+			for i := 0; i < 4; i++ {
+				wg.Add(1)
+				go func() { defer wg.Done(); _, _ = env.svc.ResolveStuckTask(context.Background(), 1, action) }()
+			}
+			wg.Wait()
+			require.Len(t, env.repo.finalized, 1, "hold finalized exactly once")
+			if action == SeedanceResolveCapture {
+				require.Equal(t, []float64{hold.Amount}, env.usage.charges)
+				require.Equal(t, SeedanceTaskStatusSettled, env.repo.task(1).Status)
+			} else {
+				require.Empty(t, env.usage.charges)
+				require.Equal(t, SeedanceTaskStatusReleased, env.repo.task(1).Status)
+			}
+			_, err = env.svc.ResolveStuckTask(context.Background(), 1, action)
+			require.ErrorIs(t, err, ErrSeedanceTaskNotStuck)
+		})
+	}
+	env := newSeedanceTestEnv()
+	env.createTask(t)
+	_, err := env.svc.ResolveStuckTask(context.Background(), 1, SeedanceResolveRelease)
+	require.ErrorIs(t, err, ErrSeedanceTaskNotStuck, "pending tasks cannot be resolved manually")
+	_, err = env.svc.ResolveStuckTask(context.Background(), 99, SeedanceResolveRelease)
+	require.ErrorIs(t, err, ErrSeedanceTaskNotStuck)
 }

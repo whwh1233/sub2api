@@ -40,8 +40,9 @@ type SeedanceBillingService struct {
 	loadAccount func(ctx context.Context, id int64) (*Account, error)
 	queryStatus func(ctx context.Context, account *Account, taskKey string) (*SeedanceStatusInfo, int, error)
 	recordUsage func(ctx context.Context, input *OpenAIRecordUsageInput) error
-	priceTokens func(ctx context.Context, apiKey *APIKey, model string, tokens int) (float64, error)
+	priceTokens SeedanceTokenPrice
 	flight      singleflight.Group
+	rounds      int
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -66,7 +67,7 @@ func NewSeedanceBillingService(gateway *OpenAIGatewayService, repo SeedanceTaskR
 }
 
 // SetTokenPricer overrides how Seedance tokens are priced (tests/alternate pricing).
-func (s *SeedanceBillingService) SetTokenPricer(fn func(ctx context.Context, apiKey *APIKey, model string, tokens int) (float64, error)) {
+func (s *SeedanceBillingService) SetTokenPricer(fn SeedanceTokenPrice) {
 	if s != nil {
 		s.priceTokens = fn
 	}
@@ -112,10 +113,13 @@ func (s *SeedanceBillingService) ReserveCreateHold(ctx context.Context, apiKey *
 	}
 	billingModel, priced := s.resolveBillingModel(ctx, apiKey, info.Model, estimateResolution)
 	if !priced {
+		if s.hasZeroPrice(ctx, apiKey, info.Model, estimateResolution) {
+			return nil, nil // free model: nothing to hold, legacy billing applies
+		}
 		return nil, ErrSeedanceHoldUnpriced
 	}
 	tokens := seedanceEstimateTokens(resolution, info.DurationSeconds, info.DurationSet, info.HasVideoInput)
-	cost, err := s.priceTokens(ctx, apiKey, billingModel, tokens)
+	_, cost, err := s.priceTokens(ctx, apiKey, billingModel, tokens)
 	if err != nil {
 		return nil, ErrSeedanceHoldUnpriced
 	}
@@ -159,6 +163,17 @@ func (s *SeedanceBillingService) ReserveCreateHold(ctx context.Context, apiKey *
 	return hold, nil
 }
 
+// hasZeroPrice reports a model explicitly priced at 0: no candidate has a
+// positive base price, but pricing resolves without error.
+func (s *SeedanceBillingService) hasZeroPrice(ctx context.Context, apiKey *APIKey, model, resolution string) bool {
+	for _, candidate := range SeedanceBillingModelCandidates(model, resolution) {
+		if base, _, err := s.priceTokens(ctx, apiKey, candidate, 1_000_000); err == nil && base == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func roundSeedanceAmount(v float64) float64 {
 	const scale = 1e8
 	return float64(int64(v*scale+0.5)) / scale
@@ -174,6 +189,7 @@ func (s *SeedanceBillingService) ReleaseUncommittedHold(ctx context.Context, hol
 	defer cancel()
 	if _, err := s.repo.FinalizeSeedanceHold(ctx, &SeedanceFinalizeCommand{
 		SeedanceHoldCommand: SeedanceHoldCommand{HoldID: hold.ID, UserID: hold.UserID, APIKeyID: hold.APIKeyID, Amount: hold.Amount},
+		ExpectedStatus:      SeedanceTaskStatusReserving,
 		TaskStatus:          SeedanceTaskStatusReleased,
 		LastError:           "create not accepted",
 	}); err != nil {
@@ -227,7 +243,7 @@ func (s *SeedanceBillingService) ObserveStatus(ctx context.Context, taskKey stri
 			defer s.recoverPanic("status_poll_finalize", task.TaskKey)
 			fctx, cancel := context.WithTimeout(context.Background(), seedanceFinalizeTimeout)
 			defer cancel()
-			if err := s.finalizeOnce(fctx, task, &snapshot); err != nil && !errors.Is(err, errSeedanceRetryLater) {
+			if err := s.finalizeOnce(fctx, task, &snapshot, false); err != nil && !errors.Is(err, errSeedanceRetryLater) {
 				logger.L().Warn("seedance.status_poll_finalize_failed", zap.String("task", task.TaskKey), zap.Error(err))
 			}
 		}()
@@ -246,17 +262,17 @@ var errSeedanceRetryLater = errors.New("seedance settlement deferred")
 
 // finalizeOnce collapses concurrent finalization of one task (client polls and
 // the poller) into a single in-flight run per process.
-func (s *SeedanceBillingService) finalizeOnce(ctx context.Context, task *SeedanceTask, info *SeedanceStatusInfo) error {
+func (s *SeedanceBillingService) finalizeOnce(ctx context.Context, task *SeedanceTask, info *SeedanceStatusInfo, fromPoller bool) error {
 	_, err, _ := s.flight.Do(task.TaskKey, func() (any, error) {
-		return nil, s.finalize(ctx, task, info)
+		return nil, s.finalize(ctx, task, info, fromPoller)
 	})
 	return err
 }
 
 // finalize settles, captures or releases a task for a terminal upstream status.
-func (s *SeedanceBillingService) finalize(ctx context.Context, task *SeedanceTask, info *SeedanceStatusInfo) error {
+func (s *SeedanceBillingService) finalize(ctx context.Context, task *SeedanceTask, info *SeedanceStatusInfo, fromPoller bool) error {
 	if SeedanceTerminalSuccess(info.Status) {
-		return s.settle(ctx, task, info)
+		return s.settle(ctx, task, info, fromPoller)
 	}
 	if task.SuccessObserved {
 		return s.capture(ctx, task, "upstream status "+info.Status+" after success")
@@ -267,6 +283,7 @@ func (s *SeedanceBillingService) finalize(ctx context.Context, task *SeedanceTas
 func (s *SeedanceBillingService) release(ctx context.Context, task *SeedanceTask, status, reason string) error {
 	_, err := s.repo.FinalizeSeedanceHold(ctx, &SeedanceFinalizeCommand{
 		SeedanceHoldCommand: SeedanceHoldCommand{HoldID: task.HoldID, UserID: task.UserID, APIKeyID: task.APIKeyID, Amount: task.HoldAmount},
+		ExpectedStatus:      task.Status,
 		TaskStatus:          status,
 		LastError:           reason,
 	})
@@ -333,7 +350,7 @@ func (s *SeedanceBillingService) chargeUsage(ctx context.Context, task *Seedance
 	return err
 }
 
-func (s *SeedanceBillingService) settle(ctx context.Context, task *SeedanceTask, info *SeedanceStatusInfo) error {
+func (s *SeedanceBillingService) settle(ctx context.Context, task *SeedanceTask, info *SeedanceStatusInfo, fromPoller bool) error {
 	if !task.SuccessObserved {
 		observedAt := s.now()
 		resolution := firstNonEmpty(info.Resolution, task.RequestResolution)
@@ -352,11 +369,16 @@ func (s *SeedanceBillingService) settle(ctx context.Context, task *SeedanceTask,
 	billingModel, priced := s.resolveBillingModel(ctx, apiKey, task.Model, task.SuccessResolution)
 	var actual float64
 	if priced {
-		actual, err = s.priceTokens(ctx, apiKey, billingModel, task.SuccessTokens)
+		_, actual, err = s.priceTokens(ctx, apiKey, billingModel, task.SuccessTokens)
 	}
 	if !priced || err != nil {
+		if !fromPoller {
+			// Client polls never count toward capture; the poller retries on its cadence.
+			return errSeedanceRetryLater
+		}
 		fails := task.PriceFailCount + 1
-		if fails >= seedancePriceFailThreshold {
+		failingSince := task.SuccessObservedAt
+		if fails >= seedancePriceFailThreshold && failingSince != nil && s.now().Sub(*failingSince) >= seedancePriceFailMinSpan {
 			return s.capture(ctx, task, "pricing unavailable after retries")
 		}
 		task.PriceFailCount = fails
@@ -377,9 +399,13 @@ func (s *SeedanceBillingService) settle(ctx context.Context, task *SeedanceTask,
 	}
 	_, err = s.repo.FinalizeSeedanceHold(ctx, &SeedanceFinalizeCommand{
 		SeedanceHoldCommand: SeedanceHoldCommand{HoldID: task.HoldID, UserID: task.UserID, APIKeyID: task.APIKeyID, Amount: task.HoldAmount},
+		ExpectedStatus:      task.Status,
 		TaskStatus:          SeedanceTaskStatusSettled,
 		ActualCost:          &actual,
 	})
+	if errors.Is(err, ErrSeedanceTaskStateChanged) {
+		return nil // finalized by a concurrent path; the charge itself is deduped
+	}
 	if err != nil {
 		return err
 	}
@@ -408,10 +434,14 @@ func (s *SeedanceBillingService) capture(ctx context.Context, task *SeedanceTask
 	}
 	_, err = s.repo.FinalizeSeedanceHold(ctx, &SeedanceFinalizeCommand{
 		SeedanceHoldCommand: SeedanceHoldCommand{HoldID: task.HoldID, UserID: task.UserID, APIKeyID: task.APIKeyID, Amount: task.HoldAmount},
+		ExpectedStatus:      task.Status,
 		TaskStatus:          SeedanceTaskStatusSettled,
 		ActualCost:          &fixed,
 		LastError:           "captured: " + reason,
 	})
+	if errors.Is(err, ErrSeedanceTaskStateChanged) {
+		return nil // finalized by a concurrent path; the charge itself is deduped
+	}
 	if err != nil {
 		return err
 	}
@@ -464,6 +494,10 @@ func (s *SeedanceBillingService) Start() {
 			func() {
 				defer s.recoverPanic("poll_round", "")
 				s.PollOnce(ctx)
+				s.rounds++
+				if s.rounds%seedanceStuckReportEvery == 1 {
+					s.ReportStuck(ctx)
+				}
 			}()
 			select {
 			case <-ctx.Done():
@@ -548,6 +582,9 @@ func (s *SeedanceBillingService) endTask(ctx context.Context, task *SeedanceTask
 	} else {
 		err = s.release(ctx, task, status, reason)
 	}
+	if errors.Is(err, ErrSeedanceTaskStateChanged) {
+		return // moved by another path (e.g. activated or settled meanwhile)
+	}
 	if err != nil {
 		msg := truncateSeedanceError(fmt.Errorf("%s: %w", reason, err))
 		logger.L().Error("seedance.task_stuck_manual_review", zap.String("task", task.TaskKey), zap.Int64("user_id", task.UserID),
@@ -566,8 +603,15 @@ func (s *SeedanceBillingService) pollTask(parent context.Context, task *Seedance
 	now := s.now()
 	log := logger.L().With(zap.String("component", "service.seedance_billing"), zap.String("task", task.TaskKey), zap.Int64("user_id", task.UserID))
 	if task.Status == SeedanceTaskStatusReserving {
-		// Never activated (crash during forwarding or a failed release): refund.
-		if err := s.release(ctx, task, SeedanceTaskStatusReleased, "reservation never activated"); err != nil {
+		// Never activated (crash during forwarding or a failed release). The
+		// row transition is conditional on still being reserving, so a create
+		// activated meanwhile is never refunded.
+		if !task.CreatedAt.IsZero() && now.Sub(task.CreatedAt) > seedanceTaskMaxAge {
+			s.endTask(ctx, task, SeedanceTaskStatusReleased, "reservation never activated (48h)")
+			return
+		}
+		err := s.release(ctx, task, SeedanceTaskStatusReleased, "reservation never activated")
+		if err != nil && !errors.Is(err, ErrSeedanceTaskStateChanged) {
 			log.Warn("seedance.reserving_release_failed", zap.Error(err))
 			s.deferPoll(ctx, task, task.NotFoundCount, truncateSeedanceError(err))
 		}
@@ -603,7 +647,7 @@ func (s *SeedanceBillingService) pollTask(parent context.Context, task *Seedance
 		return
 	}
 	if SeedanceTerminalSuccess(info.Status) || SeedanceTerminalFailure(info.Status) {
-		if err := s.finalizeOnce(ctx, task, info); err != nil && !errors.Is(err, errSeedanceRetryLater) {
+		if err := s.finalizeOnce(ctx, task, info, true); err != nil && !errors.Is(err, errSeedanceRetryLater) {
 			log.Warn("seedance.finalize_failed", zap.Error(err))
 			s.deferPoll(ctx, task, 0, truncateSeedanceError(err))
 		}
@@ -621,4 +665,74 @@ func truncateSeedanceError(err error) string {
 		msg = msg[:500]
 	}
 	return msg
+}
+
+// ReportStuck logs an error-level summary of tasks needing manual review.
+func (s *SeedanceBillingService) ReportStuck(ctx context.Context) {
+	if s == nil || s.repo == nil {
+		return
+	}
+	tasks, err := s.repo.ListSeedanceTasksByStatus(ctx, SeedanceTaskStatusStuck, 50)
+	if err != nil || len(tasks) == 0 {
+		return
+	}
+	ids := make([]int64, 0, len(tasks))
+	held := 0.0
+	for _, t := range tasks {
+		ids = append(ids, t.ID)
+		held += t.HoldAmount
+	}
+	logger.L().Error("seedance.stuck_tasks_need_review", zap.Int("count", len(tasks)), zap.Int64s("task_ids", ids), zap.Float64("frozen_total", held),
+		zap.String("hint", "GET /api/v1/admin/seedance/tasks?status=stuck, POST /api/v1/admin/seedance/tasks/:id/resolve"))
+}
+
+// ListTasksByStatus lists Seedance tasks for admin review.
+func (s *SeedanceBillingService) ListTasksByStatus(ctx context.Context, status string, limit int) ([]*SeedanceTask, error) {
+	if s == nil || s.repo == nil {
+		return nil, errors.New("seedance billing is not configured")
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	return s.repo.ListSeedanceTasksByStatus(ctx, status, limit)
+}
+
+// Admin resolutions for stuck tasks.
+const (
+	SeedanceResolveRelease = "release"
+	SeedanceResolveCapture = "capture"
+)
+
+// ErrSeedanceTaskNotStuck is returned when resolving a task that is not stuck.
+var ErrSeedanceTaskNotStuck = errors.New("seedance task is not stuck")
+
+// ResolveStuckTask releases (refund) or captures (bill the hold) a stuck task
+// exactly once: the finalize claim and the stuck->terminal row transition are
+// both conditional, so repeated or concurrent calls cannot move money twice.
+func (s *SeedanceBillingService) ResolveStuckTask(ctx context.Context, id int64, action string) (*SeedanceTask, error) {
+	if s == nil || s.repo == nil {
+		return nil, errors.New("seedance billing is not configured")
+	}
+	task, err := s.repo.GetSeedanceTaskByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if task == nil || task.Status != SeedanceTaskStatusStuck {
+		return task, ErrSeedanceTaskNotStuck
+	}
+	switch action {
+	case SeedanceResolveRelease:
+		err = s.release(ctx, task, SeedanceTaskStatusReleased, "admin release")
+	case SeedanceResolveCapture:
+		err = s.capture(ctx, task, "admin capture")
+	default:
+		return task, fmt.Errorf("unknown action %q (use release or capture)", action)
+	}
+	if errors.Is(err, ErrSeedanceTaskStateChanged) {
+		return task, ErrSeedanceTaskNotStuck
+	}
+	if err != nil {
+		return task, err
+	}
+	return s.repo.GetSeedanceTaskByID(ctx, id)
 }

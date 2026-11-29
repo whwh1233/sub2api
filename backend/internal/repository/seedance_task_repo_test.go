@@ -98,10 +98,15 @@ func TestSeedanceActivateFlipsReservingToPending(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func TestSeedanceFinalizeReleaseRefundsAndMarksRowByHold(t *testing.T) {
+var seedanceRowTransition = regexp.QuoteMeta("WHERE hold_id = $1 AND status = $2")
+
+func TestSeedanceFinalizeTransitionsRowFirstThenRefunds(t *testing.T) {
 	repo, mock := newSeedanceRepoMock(t)
 	actual := 1.25
 	mock.ExpectBegin()
+	mock.ExpectExec(seedanceRowTransition).
+		WithArgs("h1", service.SeedanceTaskStatusPending, service.SeedanceTaskStatusSettled, actual, "").
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(seedanceClaimInsert).
 		WithArgs("seedance_finalize:h1", int64(11), "seedance:release:2.50000000").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2))
@@ -112,32 +117,47 @@ func TestSeedanceFinalizeReleaseRefundsAndMarksRowByHold(t *testing.T) {
 	mock.ExpectExec(regexp.QuoteMeta("SET balance = balance + $1")).
 		WithArgs(2.5, int64(7)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec(regexp.QuoteMeta("WHERE hold_id = $1 AND status IN ('reserving', 'pending')")).
-		WithArgs("h1", service.SeedanceTaskStatusSettled, actual, "").
-		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
 	applied, err := repo.FinalizeSeedanceHold(context.Background(), &service.SeedanceFinalizeCommand{
 		SeedanceHoldCommand: service.SeedanceHoldCommand{HoldID: "h1", UserID: 7, APIKeyID: 11, Amount: 2.5},
-		TaskStatus:          service.SeedanceTaskStatusSettled, ActualCost: &actual,
+		ExpectedStatus:      service.SeedanceTaskStatusPending, TaskStatus: service.SeedanceTaskStatusSettled, ActualCost: &actual,
 	})
 	require.NoError(t, err)
 	require.True(t, applied)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestSeedanceFinalizeStateChangedRollsBackWithoutRefund(t *testing.T) {
+	repo, mock := newSeedanceRepoMock(t)
+	mock.ExpectBegin()
+	// The reserving row was activated meanwhile: the conditional transition matches nothing.
+	mock.ExpectExec(seedanceRowTransition).
+		WithArgs("h1", service.SeedanceTaskStatusReserving, service.SeedanceTaskStatusReleased, nil, "reservation never activated").
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectRollback()
+
+	applied, err := repo.FinalizeSeedanceHold(context.Background(), &service.SeedanceFinalizeCommand{
+		SeedanceHoldCommand: service.SeedanceHoldCommand{HoldID: "h1", UserID: 7, APIKeyID: 11, Amount: 2.5},
+		ExpectedStatus:      service.SeedanceTaskStatusReserving, TaskStatus: service.SeedanceTaskStatusReleased, LastError: "reservation never activated",
+	})
+	require.ErrorIs(t, err, service.ErrSeedanceTaskStateChanged)
+	require.False(t, applied)
+	require.NoError(t, mock.ExpectationsWereMet(), "no claim, no balance update")
+}
+
 func TestSeedanceFinalizeAlreadyFinalizedOnlyMarksRow(t *testing.T) {
 	repo, mock := newSeedanceRepoMock(t)
 	mock.ExpectBegin()
+	mock.ExpectExec(seedanceRowTransition).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(seedanceClaimInsert).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT request_fingerprint")).
 		WillReturnRows(sqlmock.NewRows([]string{"request_fingerprint"}).AddRow("seedance:release:9.00000000"))
-	mock.ExpectExec(regexp.QuoteMeta("UPDATE seedance_tasks")).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 
 	applied, err := repo.FinalizeSeedanceHold(context.Background(), &service.SeedanceFinalizeCommand{
 		SeedanceHoldCommand: service.SeedanceHoldCommand{HoldID: "h1", UserID: 7, APIKeyID: 11, Amount: 2.5},
-		TaskStatus:          service.SeedanceTaskStatusReleased,
+		ExpectedStatus:      service.SeedanceTaskStatusStuck, TaskStatus: service.SeedanceTaskStatusReleased,
 	})
 	require.NoError(t, err)
 	require.False(t, applied, "no second refund")
@@ -147,6 +167,7 @@ func TestSeedanceFinalizeAlreadyFinalizedOnlyMarksRow(t *testing.T) {
 func TestSeedanceFinalizeSkipsHoldThatWasNeverReserved(t *testing.T) {
 	repo, mock := newSeedanceRepoMock(t)
 	mock.ExpectBegin()
+	mock.ExpectExec(seedanceRowTransition).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(seedanceClaimInsert).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(2))
 	mock.ExpectQuery(seedanceClaimArchive).WillReturnRows(sqlmock.NewRows([]string{"request_fingerprint"}))
 	mock.ExpectQuery(regexp.QuoteMeta("FROM usage_billing_dedup\n")).WillReturnRows(sqlmock.NewRows([]string{"x"}))
@@ -155,9 +176,32 @@ func TestSeedanceFinalizeSkipsHoldThatWasNeverReserved(t *testing.T) {
 
 	applied, err := repo.FinalizeSeedanceHold(context.Background(), &service.SeedanceFinalizeCommand{
 		SeedanceHoldCommand: service.SeedanceHoldCommand{HoldID: "h1", UserID: 7, APIKeyID: 11, Amount: 2.5},
+		ExpectedStatus:      service.SeedanceTaskStatusReserving, TaskStatus: service.SeedanceTaskStatusReleased,
 	})
 	require.NoError(t, err)
 	require.False(t, applied, "no phantom refund without a reserved hold")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSeedanceFinalizeRejectsCommandWithoutExpectedStatus(t *testing.T) {
+	repo, _ := newSeedanceRepoMock(t)
+	_, err := repo.FinalizeSeedanceHold(context.Background(), &service.SeedanceFinalizeCommand{
+		SeedanceHoldCommand: service.SeedanceHoldCommand{HoldID: "h1", Amount: 1}, TaskStatus: service.SeedanceTaskStatusReleased,
+	})
+	require.Error(t, err)
+}
+
+func TestSeedanceListByStatusAndGetByID(t *testing.T) {
+	repo, mock := newSeedanceRepoMock(t)
+	mock.ExpectQuery(regexp.QuoteMeta("FROM seedance_tasks WHERE status = $1 ORDER BY id LIMIT $2")).
+		WithArgs("stuck", 50).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	tasks, err := repo.ListSeedanceTasksByStatus(context.Background(), "stuck", 50)
+	require.NoError(t, err)
+	require.Empty(t, tasks)
+	mock.ExpectQuery(regexp.QuoteMeta("FROM seedance_tasks WHERE id = $1")).WithArgs(int64(9)).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	task, err := repo.GetSeedanceTaskByID(context.Background(), 9)
+	require.NoError(t, err)
+	require.Nil(t, task)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

@@ -127,11 +127,24 @@ func RegisterAdminRoutes(
 		// 独立提示词输入审计
 		registerPromptAuditRoutes(admin, h)
 
+		// Seedance 计费卡住任务的人工处理
+		registerSeedanceAdminRoutes(admin, h)
+
 		// 邀请返利（专属用户管理）
 		registerAffiliateRoutes(admin, h)
 
 		// 操作审计日志
 		registerAuditLogRoutes(admin, h, stepUpAuth)
+	}
+}
+
+// registerSeedanceAdminRoutes exposes stuck Seedance billing tasks for manual
+// review and exactly-once release/capture of their frozen holds.
+func registerSeedanceAdminRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	seedance := admin.Group("/seedance")
+	{
+		seedance.GET("/tasks", h.OpenAIGateway.AdminListSeedanceTasks)
+		seedance.POST("/tasks/:id/resolve", h.OpenAIGateway.AdminResolveSeedanceTask)
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 
 type seedanceHandlerRepo struct {
 	mu         sync.Mutex
+	lookupErr  error
 	reserveErr error
 	reserved   []service.SeedanceHoldCommand
 	finalized  []service.SeedanceFinalizeCommand
@@ -55,6 +56,9 @@ func (r *seedanceHandlerRepo) ActivateSeedanceTask(_ context.Context, holdID str
 func (r *seedanceHandlerRepo) GetSeedanceTaskByKey(_ context.Context, key string) (*service.SeedanceTask, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.lookupErr != nil {
+		return nil, r.lookupErr
+	}
 	for _, t := range r.tasks {
 		if t.TaskKey == key {
 			return t, nil
@@ -80,13 +84,37 @@ func (r *seedanceHandlerRepo) MarkSeedanceTaskStuck(context.Context, int64, stri
 func (r *seedanceHandlerRepo) FinalizeSeedanceHold(_ context.Context, cmd *service.SeedanceFinalizeCommand) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.finalized = append(r.finalized, *cmd)
 	for _, t := range r.tasks {
-		if t.HoldID == cmd.HoldID && cmd.TaskStatus != "" {
+		if t.HoldID == cmd.HoldID && t.Status == cmd.ExpectedStatus {
 			t.Status = cmd.TaskStatus
+			r.finalized = append(r.finalized, *cmd)
+			return true, nil
 		}
 	}
-	return true, nil
+	return false, service.ErrSeedanceTaskStateChanged
+}
+
+func (r *seedanceHandlerRepo) GetSeedanceTaskByID(_ context.Context, id int64) (*service.SeedanceTask, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, t := range r.tasks {
+		if t.ID == id {
+			return t, nil
+		}
+	}
+	return nil, nil
+}
+
+func (r *seedanceHandlerRepo) ListSeedanceTasksByStatus(_ context.Context, status string, _ int) ([]*service.SeedanceTask, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*service.SeedanceTask
+	for _, t := range r.tasks {
+		if t.Status == status {
+			out = append(out, t)
+		}
+	}
+	return out, nil
 }
 
 var lastSeedanceBindings *grokMediaSlotBindings
@@ -97,14 +125,14 @@ func newSeedanceBillingHandler(t *testing.T) (*OpenAIGatewayHandler, *seedanceHa
 	lastSeedanceBindings = bindings
 	repo := &seedanceHandlerRepo{}
 	svc := service.NewSeedanceBillingService(h.gatewayService, repo, nil, nil, &config.Config{})
-	svc.SetTokenPricer(func(_ context.Context, _ *service.APIKey, model string, tokens int) (float64, error) {
+	svc.SetTokenPricer(func(_ context.Context, _ *service.APIKey, model string, tokens int) (float64, float64, error) {
 		switch model {
 		case "doubao-seedance":
-			return float64(tokens) * 40e-6, nil
+			return float64(tokens) * 40e-6, float64(tokens) * 40e-6, nil
 		case "free-seedance":
-			return 0, nil
+			return 0, 0, nil
 		}
-		return 0, service.ErrSeedanceHoldUnpriced
+		return 0, 0, service.ErrSeedanceHoldUnpriced
 	})
 	h.gatewayService.SetSeedanceBilling(svc)
 	return h, repo, upstream
@@ -187,4 +215,65 @@ func TestSeedanceCreateZeroCostPassesWithoutHold(t *testing.T) {
 	require.Empty(t, repo.reserved, "zero estimate: no hold, legacy billing")
 	require.Len(t, lastSeedanceBindings.pending, 1, "legacy pending billing kept for unheld tasks")
 	require.Equal(t, 1, upstream.calls)
+}
+
+func TestSeedanceLegacyPendingTaskStillBilledWhenTaskLookupFails(t *testing.T) {
+	h, repo, upstream := newSeedanceBillingHandler(t)
+	upstream.call = func(req *http.Request, _ int64) (*http.Response, error) {
+		body := `{"id":"task-free"}`
+		if req.Method == http.MethodGet {
+			body = `{"id":"task-free","status":"succeeded","usage":{"total_tokens":1000}}`
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}
+	c, w := seedanceCreateContext(`{"model":"free-seedance","resolution":"720p","content":[{"type":"text","text":"x"}]}`)
+	h.SeedanceTasks(c)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	require.Len(t, lastSeedanceBindings.pending, 1)
+
+	repo.lookupErr = errors.New("db timeout")
+	c, w = grokMediaSlotContext(context.Background(), false)
+	key, _ := middleware.GetAPIKeyFromContext(c)
+	key.Group.Platform = service.PlatformOpenAI
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v3/contents/generations/tasks/task-free", nil)
+	c.Params = gin.Params{{Key: "task_id", Value: "task-free"}}
+	h.SeedanceTasks(c)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	require.Len(t, lastSeedanceBindings.billed, 1, "legacy Redis pending owns the task: billed despite the DB error")
+}
+
+func TestSeedanceAdminListAndResolveStuckTask(t *testing.T) {
+	h, repo, upstream := newSeedanceBillingHandler(t)
+	upstream.call = func(*http.Request, int64) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"task-stuck"}`))}, nil
+	}
+	c, w := seedanceCreateContext(seedanceCreateBody)
+	h.SeedanceTasks(c)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	repo.tasks[0].Status = service.SeedanceTaskStatusStuck
+
+	gin.SetMode(gin.TestMode)
+	lw := httptest.NewRecorder()
+	lc, _ := gin.CreateTestContext(lw)
+	lc.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/seedance/tasks?status=stuck", nil)
+	h.AdminListSeedanceTasks(lc)
+	require.Equal(t, 200, lw.Code, lw.Body.String())
+	require.Contains(t, lw.Body.String(), `"count":1`)
+
+	resolve := func(action string) *httptest.ResponseRecorder {
+		rw := httptest.NewRecorder()
+		rc, _ := gin.CreateTestContext(rw)
+		rc.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/seedance/tasks/1/resolve", strings.NewReader(`{"action":"`+action+`"}`))
+		rc.Request.Header.Set("Content-Type", "application/json")
+		rc.Params = gin.Params{{Key: "id", Value: "1"}}
+		h.AdminResolveSeedanceTask(rc)
+		return rw
+	}
+	require.Equal(t, http.StatusBadRequest, resolve("delete").Code)
+	rw := resolve("release")
+	require.Equal(t, 200, rw.Code, rw.Body.String())
+	require.Equal(t, service.SeedanceTaskStatusReleased, repo.tasks[0].Status)
+	require.Len(t, repo.finalized, 1)
+	require.Equal(t, http.StatusConflict, resolve("release").Code, "second resolve moves no money")
+	require.Len(t, repo.finalized, 1)
 }

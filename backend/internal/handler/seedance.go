@@ -38,6 +38,20 @@ func (h *OpenAIGatewayHandler) SeedanceTasks(c *gin.Context) {
 	h.handleGrokMedia(c, endpoint, taskID)
 }
 
+// seedanceStatusHoldManaged decides who bills a status poll without trusting a
+// possibly failing DB lookup for legacy tasks: a legacy Redis pending record
+// (subscription, zero-hold or unregistered creates) always means the legacy
+// per-poll path; otherwise hold-and-settle owns the task when it applies.
+func seedanceStatusHoldManaged(ctx context.Context, h *OpenAIGatewayHandler, billing *service.SeedanceBillingService, key *service.APIKey, subject middleware.AuthSubject, subscription *service.UserSubscription, taskID string, result *service.OpenAIForwardResult) bool {
+	if billing == nil || !billing.AppliesTo(key, subscription) {
+		return false
+	}
+	if pending, err := h.gatewayService.LoadGrokVideoPendingBilling(ctx, taskID, subject.UserID, key.ID); err == nil && pending != nil {
+		return false
+	}
+	return billing.ObserveStatus(ctx, taskID, subject.UserID, key.ID, result.SeedanceStatus)
+}
+
 // Ark reports actual completion tokens. Never infer tokens from duration or use
 // Grok's per-second video tariff. Repeated polls share the durable task dedup key.
 func prepareSeedanceCompletionBilling(ctx context.Context, h *OpenAIGatewayHandler, key *service.APIKey, subject middleware.AuthSubject, taskID string, result *service.OpenAIForwardResult) *service.OpenAIForwardResult {

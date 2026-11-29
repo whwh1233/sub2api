@@ -63,6 +63,34 @@ func scanSeedanceTask(row seedanceRowScanner) (*service.SeedanceTask, error) {
 	return &t, nil
 }
 
+func (r *seedanceTaskRepository) GetSeedanceTaskByID(ctx context.Context, id int64) (*service.SeedanceTask, error) {
+	t, err := scanSeedanceTask(r.db.QueryRowContext(ctx, `SELECT `+seedanceTaskColumns+` FROM seedance_tasks WHERE id = $1`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return t, err
+}
+
+func (r *seedanceTaskRepository) ListSeedanceTasksByStatus(ctx context.Context, status string, limit int) ([]*service.SeedanceTask, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := r.db.QueryContext(ctx, `SELECT `+seedanceTaskColumns+` FROM seedance_tasks WHERE status = $1 ORDER BY id LIMIT $2`, strings.TrimSpace(status), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*service.SeedanceTask
+	for rows.Next() {
+		t, err := scanSeedanceTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 func (r *seedanceTaskRepository) GetSeedanceTaskByKey(ctx context.Context, taskKey string) (*service.SeedanceTask, error) {
 	t, err := scanSeedanceTask(r.db.QueryRowContext(ctx, `SELECT `+seedanceTaskColumns+` FROM seedance_tasks WHERE task_key = $1`, strings.TrimSpace(taskKey)))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -226,10 +254,12 @@ func (r *seedanceTaskRepository) ReserveSeedanceHold(ctx context.Context, cmd *s
 	return nil
 }
 
-// FinalizeSeedanceHold refunds the hold exactly once (finalize claim) and marks
-// the row (matched by hold id) terminal in the same transaction.
+// FinalizeSeedanceHold moves the row from ExpectedStatus to TaskStatus first
+// and only then refunds the hold exactly once (finalize claim), all in one
+// transaction. If the row is no longer in ExpectedStatus (e.g. a reserving
+// row was activated meanwhile) nothing is refunded: ErrSeedanceTaskStateChanged.
 func (r *seedanceTaskRepository) FinalizeSeedanceHold(ctx context.Context, cmd *service.SeedanceFinalizeCommand) (_ bool, err error) {
-	if cmd == nil || strings.TrimSpace(cmd.HoldID) == "" {
+	if cmd == nil || strings.TrimSpace(cmd.HoldID) == "" || strings.TrimSpace(cmd.ExpectedStatus) == "" || strings.TrimSpace(cmd.TaskStatus) == "" {
 		return false, errors.New("invalid seedance finalize command")
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -241,6 +271,21 @@ func (r *seedanceTaskRepository) FinalizeSeedanceHold(ctx context.Context, cmd *
 			_ = tx.Rollback()
 		}
 	}()
+	var actual any
+	if cmd.ActualCost != nil {
+		actual = *cmd.ActualCost
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE seedance_tasks
+		SET status = $3, actual_cost = COALESCE($4, actual_cost), last_error = $5, settled_at = NOW(), updated_at = NOW()
+		WHERE hold_id = $1 AND status = $2
+	`, strings.TrimSpace(cmd.HoldID), cmd.ExpectedStatus, cmd.TaskStatus, actual, cmd.LastError)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, service.ErrSeedanceTaskStateChanged
+	}
 	claims := &usageBillingRepository{db: r.db}
 	applied, err := claims.claimUsageBillingRequest(ctx, tx, service.SeedanceFinalizeRequestID(cmd.HoldID), cmd.APIKeyID, seedanceHoldFingerprint("release", cmd.Amount))
 	if errors.Is(err, service.ErrUsageBillingRequestConflict) {
@@ -271,19 +316,6 @@ func (r *seedanceTaskRepository) FinalizeSeedanceHold(ctx context.Context, cmd *
 			if n, _ := res.RowsAffected(); n == 0 {
 				return false, errors.New("seedance frozen balance is insufficient or user is gone")
 			}
-		}
-	}
-	if cmd.TaskStatus != "" {
-		var actual any
-		if cmd.ActualCost != nil {
-			actual = *cmd.ActualCost
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE seedance_tasks
-			SET status = $2, actual_cost = COALESCE($3, actual_cost), last_error = $4, settled_at = NOW(), updated_at = NOW()
-			WHERE hold_id = $1 AND status IN ('reserving', 'pending')
-		`, strings.TrimSpace(cmd.HoldID), cmd.TaskStatus, actual, cmd.LastError); err != nil {
-			return false, err
 		}
 	}
 	if err := tx.Commit(); err != nil {

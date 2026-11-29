@@ -52,13 +52,17 @@ const (
 	seedanceHoldSafetyFactor       = 1.1
 	seedanceVideoInputFactor       = 2.0
 
-	seedancePollInterval       = 15 * time.Second
-	seedancePollBatch          = 5
-	seedanceStatusTimeout      = 30 * time.Second
-	seedanceFinalizeTimeout    = 60 * time.Second
-	seedanceTaskWorkTimeout    = 50 * time.Second // per claimed task (status query + finalize)
-	seedancePollLease          = 5 * time.Minute  // > batch x task work timeout (250s) + margin
-	seedanceReservingCutoff    = 10 * time.Minute
+	seedancePollInterval    = 15 * time.Second
+	seedancePollBatch       = 5
+	seedanceStatusTimeout   = 30 * time.Second
+	seedanceFinalizeTimeout = 60 * time.Second
+	seedanceTaskWorkTimeout = 50 * time.Second // per claimed task (status query + finalize)
+	seedancePollLease       = 5 * time.Minute  // > batch x task work timeout (250s) + margin
+	// A create may legitimately still be forwarding for response_header_timeout
+	// (600s default) plus slot waits; only release reserving rows well beyond it.
+	seedanceReservingCutoff    = 30 * time.Minute
+	seedancePriceFailMinSpan   = 5 * time.Minute // capture only if pricing kept failing this long
+	seedanceStuckReportEvery   = 40              // poll rounds (~10 min) between stuck summaries
 	seedancePollInitialDelay   = 30 * time.Second
 	seedancePollMaxBackoff     = 2 * time.Minute
 	seedanceTaskMaxAge         = 48 * time.Hour
@@ -77,6 +81,9 @@ var seedanceTokensPerSecond = map[string]int{
 var (
 	// ErrSeedanceHoldUnpriced is returned when no billing model can price the estimate.
 	ErrSeedanceHoldUnpriced = errors.New("seedance pricing is not configured for this model")
+	// ErrSeedanceTaskStateChanged means the row was no longer in the expected
+	// status, so the finalize (and its money movement) was rolled back.
+	ErrSeedanceTaskStateChanged = errors.New("seedance task state changed concurrently")
 
 	seedanceResolutionSuffix = regexp.MustCompile(`(?i)-(480p|720p|1080p)$`)
 	seedanceResolutionFlag   = regexp.MustCompile(`(?i)--(?:resolution|rs)\s+(\S+)`)
@@ -129,9 +136,12 @@ type SeedanceHoldCommand struct {
 // (matched by hold id) terminal in the same transaction.
 type SeedanceFinalizeCommand struct {
 	SeedanceHoldCommand
-	TaskStatus string
-	ActualCost *float64
-	LastError  string
+	// ExpectedStatus must match the row's current status; the row transition
+	// runs first and a mismatch rolls back the refund (ErrSeedanceTaskStateChanged).
+	ExpectedStatus string
+	TaskStatus     string
+	ActualCost     *float64
+	LastError      string
 }
 
 // SeedanceTaskActivation binds an accepted upstream task to a reserving row.
@@ -164,6 +174,8 @@ type SeedanceTaskRepository interface {
 	UpdateSeedanceTaskPoll(ctx context.Context, id int64, update SeedancePollUpdate) error
 	MarkSeedanceSuccessObserved(ctx context.Context, id int64, tokens int, resolution string, observedAt time.Time) error
 	MarkSeedanceTaskStuck(ctx context.Context, id int64, lastError string) error
+	GetSeedanceTaskByID(ctx context.Context, id int64) (*SeedanceTask, error)
+	ListSeedanceTasksByStatus(ctx context.Context, status string, limit int) ([]*SeedanceTask, error)
 	// FinalizeSeedanceHold refunds the hold exactly once and marks the row.
 	// Returns applied=false when the hold was already finalized or never reserved.
 	FinalizeSeedanceHold(ctx context.Context, cmd *SeedanceFinalizeCommand) (bool, error)
@@ -281,11 +293,14 @@ func SeedanceBillingModelCandidates(model, resolution string) []string {
 	return out
 }
 
-// seedanceTokenCost prices output tokens for a billing model with the same
-// group/channel pricing and user multiplier RecordUsage would use.
-func (s *OpenAIGatewayService) seedanceTokenCost(ctx context.Context, apiKey *APIKey, model string, tokens int) (float64, error) {
+// SeedanceTokenPrice prices output tokens for a billing model: base is the
+// price at multiplier 1 (used to decide whether a model is priced at all),
+// actual applies the user/group/peak multiplier RecordUsage would use.
+type SeedanceTokenPrice func(ctx context.Context, apiKey *APIKey, model string, tokens int) (base, actual float64, err error)
+
+func (s *OpenAIGatewayService) seedanceTokenCost(ctx context.Context, apiKey *APIKey, model string, tokens int) (float64, float64, error) {
 	if s == nil || s.billingService == nil || apiKey == nil {
-		return 0, ErrSeedanceHoldUnpriced
+		return 0, 0, ErrSeedanceHoldUnpriced
 	}
 	multiplier := 1.0
 	if s.cfg != nil {
@@ -302,13 +317,17 @@ func (s *OpenAIGatewayService) seedanceTokenCost(ctx context.Context, apiKey *AP
 	multiplier, _ = computePeakAwareMultipliers(apiKey, multiplier, now)
 	cost, err := s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, model, multiplier, now, UsageTokens{OutputTokens: tokens}, "", "", nil, false)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	if cost == nil || math.IsNaN(cost.ActualCost) || math.IsInf(cost.ActualCost, 0) || cost.ActualCost < 0 {
-		return 0, ErrSeedanceHoldUnpriced
+	if cost == nil || !seedanceFiniteNonNegative(cost.TotalCost) || !seedanceFiniteNonNegative(cost.ActualCost) {
+		return 0, 0, ErrSeedanceHoldUnpriced
 	}
-	// A zero cost (rate multiplier 0 or free model) is a valid price.
-	return cost.ActualCost, nil
+	// A zero actual cost (rate multiplier 0) is a valid price.
+	return cost.TotalCost, cost.ActualCost, nil
+}
+
+func seedanceFiniteNonNegative(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
 }
 
 // ResolveSeedanceBillingModel picks the first candidate that can be priced.
@@ -316,9 +335,12 @@ func (s *OpenAIGatewayService) ResolveSeedanceBillingModel(ctx context.Context, 
 	return resolveSeedanceBillingModel(ctx, s.seedanceTokenCost, apiKey, model, resolution)
 }
 
-func resolveSeedanceBillingModel(ctx context.Context, price func(context.Context, *APIKey, string, int) (float64, error), apiKey *APIKey, model, resolution string) (string, bool) {
+// resolveSeedanceBillingModel requires a positive base price, so a sibling
+// configured without a price (0) cannot shadow the priced base model. The
+// real multiplier is applied afterwards and may legitimately be 0.
+func resolveSeedanceBillingModel(ctx context.Context, price SeedanceTokenPrice, apiKey *APIKey, model, resolution string) (string, bool) {
 	for _, candidate := range SeedanceBillingModelCandidates(model, resolution) {
-		if _, err := price(ctx, apiKey, candidate, 1_000_000); err == nil {
+		if base, _, err := price(ctx, apiKey, candidate, 1_000_000); err == nil && base > 0 {
 			return candidate, true
 		}
 	}
