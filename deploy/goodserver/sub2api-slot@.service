@@ -1,0 +1,38 @@
+# Blue-green slot unit for goodserver.
+# Instance name = loopback port (8091 or 8092). Caddy owns the public ports
+# (:8080 plain HTTP/h2c, :443 sites) and proxies to whichever slot is healthy.
+#
+# Install:  cp deploy/goodserver/sub2api-slot@.service /etc/systemd/system/
+#           systemctl daemon-reload
+# Each slot runs its own copy of the binary so the previous version stays
+# available for instant rollback:
+#   /root/sub2api/backend/slots/<port>/sub2api-linux
+[Unit]
+Description=Sub2API blue-green slot on 127.0.0.1:%i
+Documentation=https://github.com/whwh1233/sub2api
+After=network.target postgresql.service redis-server.service
+Wants=postgresql.service redis-server.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/root/sub2api/backend
+ExecStart=/root/sub2api/backend/slots/%i/sub2api-linux
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sub2api-%i
+Environment=GIN_MODE=release
+Environment=TMPDIR=/var/tmp/sub2api
+Environment=SERVER_HOST=127.0.0.1
+Environment=SERVER_PORT=%i
+# Let in-flight streaming requests finish after the listener closes. Caddy
+# sends new requests to the other slot meanwhile. Keep TimeoutStopSec larger.
+Environment=SERVER_SHUTDOWN_TIMEOUT=600
+KillSignal=SIGTERM
+TimeoutStopSec=660
+
+[Install]
+WantedBy=multi-user.target
