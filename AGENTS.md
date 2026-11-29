@@ -19,6 +19,16 @@ logs, database checks, deployment verification, and troubleshooting. Do not
 probe `vps`, `myvps2`, or other SSH hosts for `sub2api` production service
 state unless the user explicitly asks for those hosts.
 
+## Production Deployment Topology
+
+Since 2026-11-29 `goodserver` runs sub2api as blue-green slots
+(`sub2api-slot@8091` / `sub2api-slot@8092`, loopback only) behind Caddy; public
+port 8080 is REDIRECTed to Caddy `:8093`. Deploy and roll back only with
+`deploy/goodserver/bluegreen-deploy.sh` (see `docs/UPGRADE_RUNBOOK.md` section 7).
+Never start, restart or re-enable the legacy `sub2api.service`, and do not use
+`deploy/remote-pull-restart.sh` on goodserver. Each deploy step is still
+confirmed with the user as below.
+
 ## Production Data Sync Before Upgrade Testing
 
 For routine development and feature validation, use a local production-derived

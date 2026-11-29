@@ -9,6 +9,14 @@
 
 set -euo pipefail
 
+# Obsolete on goodserver since 2026-11-29: production runs blue-green slots
+# behind Caddy. Restarting the legacy sub2api.service here would start a second
+# backend on *:8080 outside Caddy. Use deploy/goodserver/bluegreen-deploy.sh.
+if [ -f /etc/systemd/system/sub2api-slot@.service ] && [ "${ALLOW_LEGACY_RESTART:-0}" != "1" ]; then
+    echo "ERROR: blue-green slots are installed; use deploy/goodserver/bluegreen-deploy.sh (see docs/UPGRADE_RUNBOOK.md section 7)" >&2
+    exit 1
+fi
+
 REPO_DIR="${REPO_DIR:-/root/sub2api}"
 BINARY="$REPO_DIR/backend/sub2api-linux"
 BACKUP="$BINARY.prev"

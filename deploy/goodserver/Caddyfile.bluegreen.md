@@ -1,6 +1,6 @@
 # goodserver Caddy changes for blue-green slots
 
-Generated for the 2026-11 cut-over. Apply to `/etc/caddy/Caddyfile` only as a
+Reflects the configuration deployed on 2026-11-29. To change it, apply to `/etc/caddy/Caddyfile` only as a
 separately confirmed release step: copy the live file to a timestamped backup,
 edit, run `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`,
 show the diff, then `systemctl reload caddy`.
@@ -32,14 +32,23 @@ checks: an idle slot would otherwise log a failed check every interval.
 }
 ```
 
-## 3. Public plain-HTTP listener replacing the backend's own `*:8080`
+## 3. Public port 8080 (as deployed: REDIRECT to Caddy :8093)
 
-Keeps direct clients (for example user 665 on 173.231.31.50) on the same
-IP:port with no client change. No read/write timeout, matching the previous
-direct connection.
+The legacy backend held `*:8080`, so instead of binding 8080 Caddy listens on
+`:8093` and new public 8080 connections are REDIRECTed there by
+`sub2api-8080-redirect.service` (scripts and ufw rule in `deploy/goodserver/d1/`).
+This let the cut-over happen without restarting the backend. Nothing listens on
+8080 now; binding Caddy to 8080 and removing the redirect is optional.
 
 ```caddyfile
-http://:8080 {
+{
+	servers :8093 {
+		protocols h1 h2c
+	}
+}
+
+http://:8093 {
+	import access-log
 	reverse_proxy {
 		import sub2api_upstream
 		flush_interval -1
@@ -49,17 +58,10 @@ http://:8080 {
 
 ## 4. Existing sites
 
-In `api.closeai.space`, `closeai.space, www.closeai.space` and
-`edge.closeai.space`, replace `reverse_proxy 127.0.0.1:8080 {` with:
-
-```caddyfile
-	reverse_proxy {
-		import sub2api_upstream
-```
-
-and keep each site's existing sub-directives (`flush_interval -1`, the
-`transport http { ... }` block). `webmail.closeai.space` (127.0.0.1:8082) is
-unrelated and must not change.
+`api.closeai.space`, `closeai.space, www.closeai.space` and `edge.closeai.space`
+use `reverse_proxy { import sub2api_upstream ... }` and keep their own
+sub-directives (`flush_interval -1`, `transport http { ... }`).
+`webmail.closeai.space` (127.0.0.1:8082) is unrelated.
 
 ## 5. Client IPs
 

@@ -1,17 +1,47 @@
 # Sub2API Upgrade Runbook
 
-This runbook records the verified production upgrade procedure established on
-2026-07-11. A fresh agent/session must read it before any future upgrade.
+This runbook records the verified production upgrade procedure. It was first
+established on 2026-07-11; since 2026-11-29 production runs as **blue-green
+slots behind Caddy** (section 7). A fresh agent/session must read it before any
+future upgrade.
 
 ## 1. Fixed environment facts
 
 - Production SSH host: `goodserver`.
 - Production repository: `/root/sub2api`.
-- Production service: `sub2api.service`.
+- Production service: **`sub2api-slot@8091` or `sub2api-slot@8092`** (exactly one
+  active). The legacy `sub2api.service` (binary `backend/sub2api-linux`, listening
+  on `*:8080`) is stopped and disabled since 2026-11-29; never start or restart it
+  as part of a release.
 - Production Git origin: `https://github.com/whwh1233/sub2api.git`.
 - Production pulls only; do not add a token or deploy key unless explicitly requested.
 - Every production mutation, push, restart, deployment, or rollback is a
   separately confirmed step under `AGENTS.md`.
+
+### Production topology (since 2026-11-29)
+
+```text
+client -> :443 (closeai.space, www, api, edge) ----------------------> Caddy
+client -> :8080 -> iptables REDIRECT (sub2api-8080-redirect) -> Caddy :8093
+Caddy -> (sub2api_upstream) -> 127.0.0.1:<active slot 8091|8092> -> sub2api-slot@<port>
+```
+
+- Caddy (`/etc/caddy/Caddyfile`, binary `/usr/local/lib/caddy/caddy-2.11.4`)
+  terminates :443 and listens on `:8093` (h1 + h2c). Every sub2api site uses
+  `reverse_proxy { import sub2api_upstream ... }`. The snippet lists ONLY the
+  active slot (`to 127.0.0.1:8091` or `:8092`); no active health checks.
+- Public port 8080 is kept for direct clients (for example user 665). Nothing
+  listens on 8080; `sub2api-8080-redirect.service` (oneshot, enabled) adds an
+  IPv4/IPv6 nat PREROUTING `REDIRECT 8080 -> 8093` for NEW connections. ufw only
+  accepts 8093 when `--ctstate DNAT` (lines tagged `sub2api-d1` in
+  `/etc/ufw/before.rules` and `before6.rules`), so 8093 stays closed to direct
+  access. Scripts: `deploy/goodserver/d1/`.
+- Slots: `systemctl` template `/etc/systemd/system/sub2api-slot@.service`
+  (repo copy `deploy/goodserver/sub2api-slot@.service`), binary
+  `/root/sub2api/backend/slots/<port>/sub2api-linux`, `SERVER_HOST=127.0.0.1`,
+  `SERVER_PORT=<port>`, `SERVER_SHUTDOWN_TIMEOUT=600`, `TimeoutStopSec=660`,
+  WorkingDirectory `/root/sub2api/backend` (shared `config.yaml` and data dir).
+- Ports in use that must not be reused: 8081 docker-proxy, 8082 webmail.
 
 ## 2. Fresh production database sync
 
@@ -183,33 +213,61 @@ loopback-only high port. Do not call `systemctl` or replace the live binary.
 The host has `gzip`, `sha256sum`, and `timeout`; it currently lacks `file` and
 `readelf`, which are optional and must not become deployment dependencies.
 
-## 7. Production deployment
+## 7. Production deployment (blue-green, zero downtime, any time of day)
 
-Before pull, copy—never move—the live binary through a staging path to:
+Low-traffic windows are no longer required. Only avoid :00–:06 of each hour,
+when the scheduled backup's `pg_dump` holds the migrations advisory lock (a new
+slot's migrations would queue behind it).
 
-```text
-/root/sub2api/backend/sub2api-linux.prev
+Normal release, after the artifact is pushed to `main` and the user confirms:
+
+```bash
+bash /root/sub2api/deploy/goodserver/bluegreen-deploy.sh status     # which slot is active
+bash /root/sub2api/deploy/goodserver/bluegreen-deploy.sh deploy     # release
+bash /root/sub2api/deploy/goodserver/bluegreen-deploy.sh rollback   # back to the other slot's binary
 ```
 
-Require live and backup SHA equality while the service remains active.
+`deploy` does, in order, aborting with the active slot untouched on any failure:
 
-The verified `deploy/remote-pull-restart.sh` flow is:
+1. Requires exactly one active slot; the other one is the target (8091 <-> 8092
+   alternate; if 8092 is active the new version goes to 8091).
+2. `git pull --ff-only origin main`.
+3. `gzip -t`, decompress into `backend/slots/<target>/`, require the raw SHA from
+   `backend/sub2api-linux.sha256`.
+4. `systemctl start sub2api-slot@<target>`: the new version runs migrations
+   while the old slot keeps serving.
+5. Full gate on `127.0.0.1:<target>`: `/health`, `/` HTML, `/setup/status`, every
+   JS/CSS asset 200 and non-empty. Gate failure stops the target.
+6. `caddy_point_to <target>`: backup `/etc/caddy/Caddyfile.before-slot-*`, rewrite
+   the `(sub2api_upstream)` block, `caddy validate`, `systemctl reload caddy`.
+   Reload is graceful: requests already on the old slot finish there.
+7. Enable the target, disable the old slot and `systemctl stop --no-block` it.
+   The old slot closes its listener and drains in-flight requests for up to
+   600 s (streams longer than that are cut).
 
-1. Preserve the current binary as `.prev` while it is running.
-2. `git pull origin main`.
-3. Require gzip and the raw checksum.
-4. `gzip -t`, decompress to `sub2api-linux.new`, and verify raw SHA.
-5. Atomically rename the staged binary to the live path.
-6. Restart `sub2api`.
-7. Require active state; after replacement failure, restore `.prev` and restart.
+`rollback` runs steps 4–7 for the other slot's existing binary (the previous
+version). If the old slot is still draining, `systemctl start` waits for the
+drain to finish.
 
-During the first transition from tracked raw binary to compressed artifact, run
-the guarded `git pull --ff-only` and newly pulled deploy script in one confirmed
-SSH step. Do not pause with the tracked raw path deleted and no replacement installed.
+Release prerequisites:
 
-Upgrade may briefly restart service. Do not infer permission for stop-first
-rollback. Zero-stop rollback remains documented in
-`docs/superpowers/plans/2026-07-11-goodserver-release-and-zero-stop-rollback.md`.
+- **Migrations must stay backward compatible** with the previous version (add
+  tables/columns with defaults/indexes only), because the old slot keeps running
+  against the migrated database while it drains, and rollback reuses it. A
+  release with destructive migrations (drop/rename/type change) needs a separate
+  plan.
+- Watch `pg_stat_activity` lock waits while migrations run on large tables
+  (`usage_logs` is ~20 GB); usage records are written asynchronously and may be
+  dropped if inserts stay blocked.
+- PostgreSQL `max_connections` is 100 and each instance defaults to
+  `database.max_open_conns: 256`; two instances overlap during a switch. Check
+  connection count if traffic is high (not yet tuned as of 2026-11-29).
+
+Legacy: `deploy/remote-pull-restart.sh` (restart `sub2api.service` in place) is
+obsolete for goodserver and refuses to run when slot units exist. The 2026-11-29
+cut-over records live in `TASK_LOG.md` (`D:\codex\myvps2`), scripts in
+`deploy/goodserver/d1/` (Caddy takeover of 8080) and `deploy/goodserver/d2/`
+(first switch from the legacy service).
 
 ## 8. Production completion checks
 
@@ -217,7 +275,8 @@ Do not call a release complete until all are freshly verified:
 
 - Production HEAD equals the intended commit.
 - Installed binary SHA equals `backend/sub2api-linux.sha256`.
-- systemd reports active/running, success, exit status 0, and no unexpected restarts.
+- `sub2api-slot@<active>` is active/running and enabled, `Result=success`, `NRestarts=0`; the other slot is inactive/disabled; `sub2api.service` stays inactive/disabled.
+- `/etc/caddy/Caddyfile` `(sub2api_upstream)` points at the active slot; public :8080 and :443 return 200.
 - `/health` returns 200 repeatedly.
 - `/` returns 200 HTML and its actual JS/CSS assets return 200.
 - `/setup/status` reports setup complete.
@@ -252,12 +311,10 @@ audit-event data was approximately 1.42 GiB in zstd directory format. Preserve a
 validated backup on disk and check staging capacity; do not rely on the old
 successful-full-dump size/time benchmarks for the expanded audit history.
 
-- Preserve `sub2api-linux.prev` until retention expires.
+- The previous version stays in the other slot directory (`backend/slots/<port>/`); keep it until the next release overwrites it. `backend/sub2api-linux` is the pre-2026-11-29 legacy binary.
 - Binary rollback and database rollback are separate operations.
 - Do not assume old code plus the migrated primary database is a complete rollback.
-- For no-stop rollback, start old code against its rollback database on an
-  alternate port, health-gate it, switch the proxy, then decide whether to stop
-  the new service.
+- Code rollback without downtime: `bluegreen-deploy.sh rollback`.
 - Cleanup is destructive and separately confirmed. List exact paths and sizes first.
 - Never delete `.prev` as part of generic temporary cleanup.
 
