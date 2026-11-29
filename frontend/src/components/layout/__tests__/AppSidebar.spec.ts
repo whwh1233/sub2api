@@ -29,6 +29,7 @@ vi.mock('vue-i18n', async () => {
     'nav.usage': '使用记录',
     'nav.dailyLeaderboard': '每日榜单',
     'nav.availableChannels': '可用渠道',
+    'nav.modelPricing': '原生模型价格',
     'nav.channelStatus': '渠道状态',
     'nav.mySubscriptions': '我的订阅',
     'nav.buySubscription': '充值/订阅',
@@ -230,12 +231,20 @@ describe('AppSidebar user navigation order', () => {
       '对话测试',
       'AI生图',
       '模型价格',
+      '原生模型价格',
       '可用渠道',
       '渠道状态',
       '邀请返利',
       '个人资料',
       'MCP 接入',
     ])
+  })
+})
+
+describe('AppSidebar model pricing tab', () => {
+  it('shows the native model pricing tab behind the model plaza flag', () => {
+    expect(componentSource).toContain('const flagModelPricing = makeSidebarFlag(FeatureFlags.modelPlaza)')
+    expect(componentSource).toMatch(/path: '\/pricing'[^\n]*featureFlag: flagModelPricing/)
   })
 })
 

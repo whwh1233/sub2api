@@ -710,13 +710,61 @@ export default {
       unitPerMillion: '$ / 1M token',
       perUnitRequest: '/ 次',
       perUnitImage: '/ 张',
+      perUnitSecond: '/ 秒',
       perRequest: '按次计费',
-      perImage: '按图片计费'
+      perImage: '按图片计费',
+      perSecond: '按秒计费'
     },
     nav: {
       login: '登录',
       backToDashboard: '回到后台'
     }
+  },
+
+  // 模型价格（侧边栏 tab：按模型 / 按分组展示实付价格）
+  modelPricing: {
+    title: '模型价格',
+    subtitle: '你调用每个模型实际要付的价格，与扣费实时同步',
+    loadFailed: '价格加载失败，请刷新页面重试',
+    empty: '暂时没有可展示的模型',
+    noMatch: '没有找到包含「{query}」的模型',
+    seriesLabel: '系列',
+    modelCount: '{count} 个模型',
+    columns: {
+      model: '模型',
+      input: '输入',
+      output: '输出',
+      cache: '缓存',
+      group: '分组'
+    },
+    official: '官方 {price}',
+    readShort: '读',
+    writeShort: '写',
+    write1h: '1 小时 {price}',
+    inShort: '入',
+    outShort: '出',
+    mine: '你在用',
+    cheapest: '最便宜',
+    groupsCount: '{count} 个分组',
+    details: '明细',
+    standard: '标准价',
+    tierContext: '上下文 {tier}',
+    weekdays: '工作日 ',
+    tieredNote: '按上下文长度分 {count} 档',
+    timePricedNote: '部分时段价格不同',
+    peakShort: '高峰时段加价',
+    peakNote: '高峰时段 {window} 按以上价格的 {multiplier} 倍计费',
+    billing: {
+      video: '按秒计费',
+      image: '按张计费',
+      request: '按次计费'
+    },
+    unit: {
+      second: '/ 秒',
+      image: '/ 张',
+      request: '/ 次'
+    },
+    footnote: '价格单位为美元 / 百万 token，已按你的账户计算。分组由 API 密钥决定，在「API 密钥」里可以切换。'
   },
 
   affiliate: {

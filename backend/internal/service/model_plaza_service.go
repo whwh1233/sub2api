@@ -72,6 +72,8 @@ type ModelPlazaService struct {
 	pricingService *PricingService
 	billingService *BillingService
 	resolver       *ModelPricingResolver
+	// recentModels 近期真实调用的模型（可为 nil）；与分组配置一起补足未配渠道时的模型枚举。
+	recentModels *plazaRecentModelCache
 }
 
 // NewModelPlazaService 创建模型广场服务。
@@ -81,6 +83,7 @@ func NewModelPlazaService(
 	pricingService *PricingService,
 	billingService *BillingService,
 	resolver *ModelPricingResolver,
+	recentModels PlazaRecentModelSource,
 ) *ModelPlazaService {
 	return &ModelPlazaService{
 		channelRepo:    channelRepo,
@@ -88,6 +91,7 @@ func NewModelPlazaService(
 		pricingService: pricingService,
 		billingService: billingService,
 		resolver:       resolver,
+		recentModels:   newPlazaRecentModelCache(recentModels),
 	}
 }
 
@@ -198,6 +202,44 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 		}
 	}
 
+	// 补充来源：分组配置点名的模型 + 近期真实调用的模型。渠道已枚举到的模型优先；
+	// 补充模型若最终算不出任何价格（实收与官方参考都缺）则不展示。
+	recent := s.recentModels.get(ctx)
+	supplemental := make(map[int64]map[modelKey]struct{})
+	for _, gid := range order {
+		pg := byGroup[gid]
+		g := groupEnt[gid]
+		if pg.Platform == PlatformComposite {
+			continue
+		}
+		idx := modelIdx[gid]
+		if idx == nil {
+			idx = make(map[modelKey]int)
+			modelIdx[gid] = idx
+		}
+		addModel := func(name string, fromUsage bool) {
+			if fromUsage && g.ModelAllowlistEnabled() && !g.ModelAllowlist.Allows(name) {
+				return
+			}
+			key := modelKey{platform: pg.Platform, name: name}
+			if _, seen := idx[key]; seen {
+				return
+			}
+			idx[key] = len(pg.Models)
+			pg.Models = append(pg.Models, PlazaModel{Name: name, Platform: pg.Platform})
+			if supplemental[gid] == nil {
+				supplemental[gid] = make(map[modelKey]struct{})
+			}
+			supplemental[gid][key] = struct{}{}
+		}
+		for _, name := range plazaGroupConfiguredModels(g) {
+			addModel(name, false)
+		}
+		for _, name := range recent[gid] {
+			addModel(name, true)
+		}
+	}
+
 	officialMemo := make(map[string]*PlazaOfficialPricing)
 	out := make([]PlazaGroup, 0, len(order))
 	for _, gid := range order {
@@ -212,9 +254,20 @@ func (s *ModelPlazaService) ListGroups(ctx context.Context) ([]PlazaGroup, error
 			return pg.Models[i].Platform < pg.Models[j].Platform
 		})
 		g := groupEnt[gid]
+		kept := pg.Models[:0]
 		for j := range pg.Models {
-			s.fillDisplayPricing(ctx, &pg.Models[j], g)
-			pg.Models[j].OfficialPricing = s.lookupOfficialPricing(ctx, pg.Models[j].Name, officialMemo)
+			m := pg.Models[j]
+			s.fillDisplayPricing(ctx, &m, g)
+			m.OfficialPricing = s.lookupOfficialPricing(ctx, m.Name, officialMemo)
+			if _, extra := supplemental[gid][modelKey{platform: m.Platform, name: m.Name}]; extra &&
+				m.Pricing == nil && m.OfficialPricing == nil {
+				continue
+			}
+			kept = append(kept, m)
+		}
+		pg.Models = kept
+		if len(pg.Models) == 0 {
+			continue
 		}
 		out = append(out, *pg)
 	}
@@ -239,6 +292,10 @@ func (s *ModelPlazaService) fillDisplayPricing(ctx context.Context, m *PlazaMode
 		if groupPricing.BillingMode == BillingModeImage || groupPricing.BillingMode == BillingModePerRequest {
 			return
 		}
+	}
+	if videoPricing := plazaGroupVideoPricing(g, m.Name); videoPricing != nil {
+		m.Pricing = videoPricing
+		return
 	}
 	if s.billingService != nil && s.resolver != nil {
 		sched, err := s.billingService.ResolveContextPricingSchedule(ctx, s.resolver, ContextPricingScheduleInput{

@@ -706,13 +706,61 @@ export default {
       unitPerMillion: '$ / 1M tokens',
       perUnitRequest: '/ request',
       perUnitImage: '/ image',
+      perUnitSecond: '/ second',
       perRequest: 'Per request',
-      perImage: 'Per image'
+      perImage: 'Per image',
+      perSecond: 'Per second'
     },
     nav: {
       login: 'Sign In',
       backToDashboard: 'Back to Console'
     }
+  },
+
+  // Model pricing (sidebar tab: actual charged prices by model / by group)
+  modelPricing: {
+    title: 'Model Pricing',
+    subtitle: 'What you actually pay per model, synced with billing',
+    loadFailed: 'Prices failed to load. Refresh the page to try again.',
+    empty: 'No models to show yet',
+    noMatch: 'No models match "{query}"',
+    seriesLabel: 'Series',
+    modelCount: '{count} models',
+    columns: {
+      model: 'Model',
+      input: 'Input',
+      output: 'Output',
+      cache: 'Cache',
+      group: 'Group'
+    },
+    official: 'Official {price}',
+    readShort: 'Read',
+    writeShort: 'Write',
+    write1h: '1h {price}',
+    inShort: 'In',
+    outShort: 'Out',
+    mine: 'In use',
+    cheapest: 'Cheapest',
+    groupsCount: '{count} groups',
+    details: 'Details',
+    standard: 'Standard',
+    tierContext: 'Context {tier}',
+    weekdays: 'Weekdays ',
+    tieredNote: '{count} context-length tiers',
+    timePricedNote: 'Prices vary by time of day',
+    peakShort: 'Peak-hour surcharge',
+    peakNote: 'During peak hours {window}, prices above are multiplied by {multiplier}',
+    billing: {
+      video: 'Billed per second',
+      image: 'Billed per image',
+      request: 'Billed per request'
+    },
+    unit: {
+      second: '/ sec',
+      image: '/ image',
+      request: '/ request'
+    },
+    footnote: 'Prices are in USD per million tokens and already reflect your account. Your group comes from your API key; change it under API Keys.'
   },
 
   affiliate: {
