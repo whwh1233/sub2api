@@ -36,6 +36,12 @@ server:
   # Keep-alive idle timeout in seconds.
   # Keep-Alive 空闲连接超时（秒）。
   idle_timeout: 120
+  # Graceful shutdown: max seconds to wait for in-flight requests after the
+  # listener closes. Raise it (e.g. 600) only with blue-green deploys, and keep
+  # systemd TimeoutStopSec above it.
+  # 优雅关闭：停止监听后等待进行中请求完成的最长秒数。只有在蓝绿切换（另一实例
+  # 接新流量）时才调大（如 600），并让 systemd TimeoutStopSec 大于该值。
+  shutdown_timeout: 5
   # Trusted proxies used when security.trust_forwarded_ip_for_api_key_acl is false.
   # List only the exact proxy addresses that connect directly to Sub2API.
   # Set [] explicitly to disable forwarded-IP trust in high-security mode.

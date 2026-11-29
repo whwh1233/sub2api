@@ -185,9 +185,10 @@ func runMainServer() {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 
-	log.Println("Shutting down server...")
+	shutdownTimeout := serverShutdownTimeout(cfg)
+	log.Printf("Shutting down server (waiting up to %s for in-flight requests)...", shutdownTimeout)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
 	if err := app.Server.Shutdown(ctx); err != nil {
@@ -195,4 +196,14 @@ func runMainServer() {
 	}
 
 	log.Println("Server exited")
+}
+
+// serverShutdownTimeout bounds how long graceful shutdown waits for in-flight
+// requests (including long streaming responses) after the listener closes.
+// Long values only avoid downtime when another instance takes new traffic.
+func serverShutdownTimeout(cfg *config.Config) time.Duration {
+	if cfg == nil || cfg.Server.ShutdownTimeout <= 0 {
+		return 5 * time.Second
+	}
+	return time.Duration(cfg.Server.ShutdownTimeout) * time.Second
 }

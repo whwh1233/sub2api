@@ -2851,3 +2851,28 @@ func TestLoadSimpleModeAutoCreateDefaultGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestServerShutdownTimeoutDefaultsAndValidation(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 5, cfg.Server.ShutdownTimeout, "default keeps the historical 5s drain")
+
+	cfg.Server.ShutdownTimeout = 600
+	require.NoError(t, cfg.Validate())
+
+	for _, invalid := range []int{0, -1, 3601} {
+		cfg.Server.ShutdownTimeout = invalid
+		err := cfg.Validate()
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "server.shutdown_timeout")
+	}
+}
+
+func TestServerShutdownTimeoutFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("SERVER_SHUTDOWN_TIMEOUT", "600")
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, 600, cfg.Server.ShutdownTimeout)
+}
