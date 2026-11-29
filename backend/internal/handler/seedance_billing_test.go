@@ -4,6 +4,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,12 +28,28 @@ type seedanceHandlerRepo struct {
 	tasks      []*service.SeedanceTask
 }
 
-func (r *seedanceHandlerRepo) CreateSeedanceTask(_ context.Context, t *service.SeedanceTask) error {
+func (r *seedanceHandlerRepo) ReserveSeedanceHold(_ context.Context, cmd *service.SeedanceHoldCommand, t *service.SeedanceTask) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.reserveErr != nil {
+		return r.reserveErr
+	}
+	r.reserved = append(r.reserved, *cmd)
 	t.ID = int64(len(r.tasks) + 1)
 	r.tasks = append(r.tasks, t)
 	return nil
+}
+
+func (r *seedanceHandlerRepo) ActivateSeedanceTask(_ context.Context, holdID string, a service.SeedanceTaskActivation) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, t := range r.tasks {
+		if t.HoldID == holdID && t.Status == service.SeedanceTaskStatusReserving {
+			t.TaskKey, t.AccountID, t.Status = a.TaskKey, a.AccountID, service.SeedanceTaskStatusPending
+			return nil
+		}
+	}
+	return errors.New("not reserving")
 }
 
 func (r *seedanceHandlerRepo) GetSeedanceTaskByKey(_ context.Context, key string) (*service.SeedanceTask, error) {
@@ -50,35 +67,42 @@ func (r *seedanceHandlerRepo) ClaimDueSeedanceTasks(context.Context, time.Time, 
 	return nil, nil
 }
 
-func (r *seedanceHandlerRepo) UpdateSeedanceTaskPoll(context.Context, int64, time.Time, int, string) error {
+func (r *seedanceHandlerRepo) UpdateSeedanceTaskPoll(context.Context, int64, service.SeedancePollUpdate) error {
 	return nil
 }
 
-func (r *seedanceHandlerRepo) ReserveSeedanceHold(_ context.Context, cmd *service.SeedanceHoldCommand) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.reserveErr != nil {
-		return r.reserveErr
-	}
-	r.reserved = append(r.reserved, *cmd)
+func (r *seedanceHandlerRepo) MarkSeedanceSuccessObserved(context.Context, int64, int, string, time.Time) error {
 	return nil
 }
+
+func (r *seedanceHandlerRepo) MarkSeedanceTaskStuck(context.Context, int64, string) error { return nil }
 
 func (r *seedanceHandlerRepo) FinalizeSeedanceHold(_ context.Context, cmd *service.SeedanceFinalizeCommand) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.finalized = append(r.finalized, *cmd)
+	for _, t := range r.tasks {
+		if t.HoldID == cmd.HoldID && cmd.TaskStatus != "" {
+			t.Status = cmd.TaskStatus
+		}
+	}
 	return true, nil
 }
 
+var lastSeedanceBindings *grokMediaSlotBindings
+
 func newSeedanceBillingHandler(t *testing.T) (*OpenAIGatewayHandler, *seedanceHandlerRepo, *grokMediaSlotUpstream) {
 	t.Helper()
-	h, _, _, upstream := newGrokMediaSlotHandler(t, false, false, service.PlatformOpenAI)
+	h, _, bindings, upstream := newGrokMediaSlotHandler(t, false, false, service.PlatformOpenAI)
+	lastSeedanceBindings = bindings
 	repo := &seedanceHandlerRepo{}
 	svc := service.NewSeedanceBillingService(h.gatewayService, repo, nil, nil, &config.Config{})
 	svc.SetTokenPricer(func(_ context.Context, _ *service.APIKey, model string, tokens int) (float64, error) {
-		if model == "doubao-seedance" {
+		switch model {
+		case "doubao-seedance":
 			return float64(tokens) * 40e-6, nil
+		case "free-seedance":
+			return 0, nil
 		}
 		return 0, service.ErrSeedanceHoldUnpriced
 	})
@@ -112,8 +136,10 @@ func TestSeedanceCreateHoldsAndRegistersTask(t *testing.T) {
 	require.InDelta(t, 4*21000*40e-6*1.1, repo.reserved[0].Amount, 1e-9)
 	require.Len(t, repo.tasks, 1)
 	require.Equal(t, "seedance:task-ark", repo.tasks[0].TaskKey)
+	require.Equal(t, service.SeedanceTaskStatusPending, repo.tasks[0].Status)
 	require.Equal(t, repo.reserved[0].HoldID, repo.tasks[0].HoldID)
 	require.Empty(t, repo.finalized, "registered hold stays frozen until settlement")
+	require.Empty(t, lastSeedanceBindings.pending, "hold-managed task stores no legacy per-poll pending billing")
 	require.NotContains(t, forwarded, "callback_url", "client callbacks are never forwarded upstream")
 }
 
@@ -145,8 +171,20 @@ func TestSeedanceCreateReleasesHoldOnUpstreamError(t *testing.T) {
 	require.Equal(t, 400, w.Code, w.Body.String())
 	require.Len(t, repo.reserved, 1)
 	require.Len(t, repo.finalized, 1)
-	require.Equal(t, service.SeedanceHoldOpRelease, repo.finalized[0].Op)
 	require.Equal(t, repo.reserved[0].HoldID, repo.finalized[0].HoldID)
 	require.Equal(t, repo.reserved[0].Amount, repo.finalized[0].Amount)
-	require.Empty(t, repo.tasks)
+	require.Equal(t, service.SeedanceTaskStatusReleased, repo.tasks[0].Status, "reserving row marked released with the refund")
+}
+
+func TestSeedanceCreateZeroCostPassesWithoutHold(t *testing.T) {
+	h, repo, upstream := newSeedanceBillingHandler(t)
+	upstream.call = func(*http.Request, int64) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"task-free"}`))}, nil
+	}
+	c, w := seedanceCreateContext(`{"model":"free-seedance","resolution":"720p","content":[{"type":"text","text":"x"}]}`)
+	h.SeedanceTasks(c)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	require.Empty(t, repo.reserved, "zero estimate: no hold, legacy billing")
+	require.Len(t, lastSeedanceBindings.pending, 1, "legacy pending billing kept for unheld tasks")
+	require.Equal(t, 1, upstream.calls)
 }

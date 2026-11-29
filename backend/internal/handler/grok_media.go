@@ -191,6 +191,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	var seedanceHold *service.SeedanceHold
 	seedanceHoldCommitted := false
 	if endpoint == service.SeedanceEndpointCreate && seedanceBilling.AppliesTo(apiKey, subscription) {
+		// A nil hold without error means a valid zero estimate: legacy poll billing applies.
 		hold, holdErr := seedanceBilling.ReserveCreateHold(c.Request.Context(), apiKey, requestInfo)
 		if holdErr != nil {
 			reqLog.Info("grok_media.seedance_hold_rejected", zap.Error(holdErr))
@@ -207,7 +208,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		}
 		seedanceHold = hold
 		defer func() {
-			if !seedanceHoldCommitted {
+			if seedanceHold != nil && !seedanceHoldCommitted {
 				seedanceBilling.ReleaseUncommittedHold(c.Request.Context(), seedanceHold)
 			}
 		}()
@@ -510,8 +511,8 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 
 		h.gatewayService.ReportOpenAIAccountScheduleResult(account, grokMediaScheduleModel(account, routingModel, result), true, nil)
 		if seedanceHold != nil && strings.TrimSpace(result.ResponseID) != "" {
-			if regErr := seedanceBilling.RegisterTask(requestCtx, seedanceHold, result.ResponseID, apiKey, account,
-				requestModel, result.UpstreamModel, clientRequestedModel(c, requestModel)); regErr != nil {
+			if regErr := seedanceBilling.RegisterTask(requestCtx, seedanceHold, result.ResponseID, account,
+				result.UpstreamModel, clientRequestedModel(c, requestModel)); regErr != nil {
 				// The hold is refunded by the deferred release; legacy poll billing below still applies.
 				reqLog.Error("grok_media.seedance_task_register_failed",
 					zap.Int64("account_id", account.ID),
@@ -535,30 +536,34 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			// Defer billing until status polling observes video.url. Persist create-time
 			// model/duration/resolution so status can still price if upstream omits them.
 			// Retry once: missing pending causes silent underpricing (status omits resolution).
-			pending := service.GrokVideoPendingBilling{
-				Model:                requestModel,
-				BillingModel:         firstNonEmptyString(result.BillingModel, requestModel),
-				UpstreamModel:        result.UpstreamModel,
-				VideoResolution:      result.VideoResolution,
-				VideoDurationSeconds: result.VideoDurationSeconds,
-				OriginalModel:        clientRequestedModel(c, requestModel),
-				// Wall-clock start for usage duration_ms: create accepted → first done discovery.
-				CreatedAt: videoCreateStartedAt,
-			}
-			if err := h.gatewayService.StoreGrokVideoPendingBilling(requestCtx, result.ResponseID, subject.UserID, apiKey.ID, pending); err != nil {
-				reqLog.Warn("grok_media.store_video_pending_billing_failed_retrying",
-					zap.Int64("account_id", account.ID),
-					zap.String("request_id", result.ResponseID),
-					zap.Error(err),
-				)
-				if err2 := h.gatewayService.StoreGrokVideoPendingBilling(requestCtx, result.ResponseID, subject.UserID, apiKey.ID, pending); err2 != nil {
-					// Response body may already be committed; completion path will fail-closed
-					// when pending is still missing and status cannot price duration.
-					reqLog.Error("grok_media.store_video_pending_billing_failed",
+			// Hold-managed tasks are billed only by the Seedance billing service: never
+			// store legacy per-poll pending billing for them.
+			if !seedanceHoldCommitted {
+				pending := service.GrokVideoPendingBilling{
+					Model:                requestModel,
+					BillingModel:         firstNonEmptyString(result.BillingModel, requestModel),
+					UpstreamModel:        result.UpstreamModel,
+					VideoResolution:      result.VideoResolution,
+					VideoDurationSeconds: result.VideoDurationSeconds,
+					OriginalModel:        clientRequestedModel(c, requestModel),
+					// Wall-clock start for usage duration_ms: create accepted → first done discovery.
+					CreatedAt: videoCreateStartedAt,
+				}
+				if err := h.gatewayService.StoreGrokVideoPendingBilling(requestCtx, result.ResponseID, subject.UserID, apiKey.ID, pending); err != nil {
+					reqLog.Warn("grok_media.store_video_pending_billing_failed_retrying",
 						zap.Int64("account_id", account.ID),
 						zap.String("request_id", result.ResponseID),
-						zap.Error(err2),
+						zap.Error(err),
 					)
+					if err2 := h.gatewayService.StoreGrokVideoPendingBilling(requestCtx, result.ResponseID, subject.UserID, apiKey.ID, pending); err2 != nil {
+						// Response body may already be committed; completion path will fail-closed
+						// when pending is still missing and status cannot price duration.
+						reqLog.Error("grok_media.store_video_pending_billing_failed",
+							zap.Int64("account_id", account.ID),
+							zap.String("request_id", result.ResponseID),
+							zap.Error(err2),
+						)
+					}
 				}
 			}
 		}
