@@ -37,6 +37,7 @@ vi.mock('vue-i18n', async () => {
     'nav.affiliate': '邀请返利',
     'nav.community': '交流群',
     'nav.profile': '个人资料',
+    'mcp.title': 'MCP 接入',
     'nav.lightMode': '浅色模式',
     'nav.darkMode': '深色模式',
     'nav.expand': '展开',
@@ -233,6 +234,7 @@ describe('AppSidebar user navigation order', () => {
       '渠道状态',
       '邀请返利',
       '个人资料',
+      'MCP 接入',
     ])
   })
 })
@@ -252,5 +254,15 @@ describe('AppSidebar subscription feature flag', () => {
     expect(componentSource).toMatch(/case 'recharge_only':\s*return t\('nav\.recharge'\)/)
     expect(componentSource).toMatch(/case 'subscription_only':\s*return t\('nav\.subscribe'\)/)
     expect(componentSource).toMatch(/path: '\/purchase'[^\n]*label: purchaseNavLabel\.value/)
+  })
+})
+
+describe('AppSidebar MCP entry', () => {
+  it('uses the MCP logo and shows the entry only when the deployment enables MCP', () => {
+    expect(componentSource).toContain("render: () => h(Icon, { name: 'mcp' })")
+    expect(componentSource).toContain('const flagMCP = makeSidebarFlag(FeatureFlags.mcp)')
+    expect(componentSource).toMatch(/path: '\/settings\/mcp'[^\n]*icon: MCPIcon, featureFlag: flagMCP/)
+    expect(componentSource).toMatch(/if \(flagMCP\(\)\) filtered\.push\(\{ path: '\/settings\/mcp'[^\n]*icon: MCPIcon/)
+    expect(componentSource).not.toMatch(/path: '\/settings\/mcp'[^\n]*PluginIcon/)
   })
 })
