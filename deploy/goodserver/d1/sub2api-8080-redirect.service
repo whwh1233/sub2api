@@ -1,0 +1,18 @@
+# D1: send NEW connections arriving on public port 8080 to Caddy (:8093).
+# Established connections keep going to whatever they were connected to.
+# Rollback: systemctl disable --now sub2api-8080-redirect
+[Unit]
+Description=Redirect new public :8080 connections to Caddy :8093
+After=network-online.target ufw.service docker.service caddy.service
+Wants=caddy.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -t nat -C PREROUTING -p tcp --dport 8080 -m comment --comment sub2api-8080-redirect -j REDIRECT --to-ports 8093 2>/dev/null || iptables -t nat -I PREROUTING 1 -p tcp --dport 8080 -m comment --comment sub2api-8080-redirect -j REDIRECT --to-ports 8093'
+ExecStart=/bin/sh -c 'ip6tables -t nat -C PREROUTING -p tcp --dport 8080 -m comment --comment sub2api-8080-redirect -j REDIRECT --to-ports 8093 2>/dev/null || ip6tables -t nat -I PREROUTING 1 -p tcp --dport 8080 -m comment --comment sub2api-8080-redirect -j REDIRECT --to-ports 8093'
+ExecStop=/bin/sh -c 'while iptables -t nat -D PREROUTING -p tcp --dport 8080 -m comment --comment sub2api-8080-redirect -j REDIRECT --to-ports 8093 2>/dev/null; do :; done'
+ExecStop=/bin/sh -c 'while ip6tables -t nat -D PREROUTING -p tcp --dport 8080 -m comment --comment sub2api-8080-redirect -j REDIRECT --to-ports 8093 2>/dev/null; do :; done'
+
+[Install]
+WantedBy=multi-user.target

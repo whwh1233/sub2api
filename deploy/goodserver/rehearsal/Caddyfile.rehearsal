@@ -1,0 +1,21 @@
+{
+	admin off
+	auto_https off
+	storage file_system /var/tmp/sub2api-rehearsal/storage
+	servers :18095 {
+		protocols h1 h2c
+	}
+}
+
+http://:18095 {
+	handle /__echo* {
+		reverse_proxy 127.0.0.1:18096 {
+			flush_interval -1
+		}
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+		}
+	}
+}
