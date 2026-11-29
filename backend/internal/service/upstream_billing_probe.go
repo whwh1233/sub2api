@@ -639,10 +639,7 @@ func (s *UpstreamBillingProbeService) fetchBilling(ctx context.Context, account 
 	if apiKey == "" {
 		return result, errors.New("missing_api_key")
 	}
-	baseURL := account.GetCredential("base_url")
-	if account.RoutesProtocolByInbound() && account.IsAdaptiveAPIProtocol() {
-		baseURL = account.GetCNProtocolBaseURL(APIProtocolChatCompletions)
-	}
+	baseURL := upstreamBillingProbeRawBaseURL(account)
 	if account.Platform == PlatformOpenAI {
 		if baseURL == "" {
 			// 保持官方语义：OpenAI 账号无自定义 base 时探官方域（404 → unsupported）。
@@ -659,15 +656,9 @@ func (s *UpstreamBillingProbeService) fetchBilling(ctx context.Context, account 
 	if err != nil {
 		return result, errors.New("invalid_base_url")
 	}
-	proxyURL := ""
-	if account.ProxyID != nil {
-		if account.Proxy == nil {
-			return result, errors.New("proxy_unavailable")
-		}
-		if account.Proxy.ID != *account.ProxyID {
-			return result, ErrUpstreamBillingProbeIdentityChanged
-		}
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := upstreamBillingProbeProxyURL(account)
+	if err != nil {
+		return result, err
 	}
 	probeURL := buildOpenAIEndpointURL(normalizedBaseURL, "/v1/sub2api/billing")
 	probeCtx, cancel := context.WithTimeout(ctx, upstreamBillingProbeRequestTimeout)
@@ -790,6 +781,11 @@ func (s *UpstreamBillingProbeService) probeLoadedAccount(ctx context.Context, ac
 	if errors.Is(err, ErrUpstreamBillingProbeIdentityChanged) {
 		return nil, err
 	}
+	if errors.Is(err, errBillingUnsupported) && reply.status != 0 {
+		// 上游确实应答了 404/405：不是 sub2api 中转。再按 new-api 的令牌日志
+		// 接口试一次；对方也不是 new-api 时仍记 unsupported，行为与此前一致。
+		return s.probeNewAPIAccount(ctx, account, intervalMinutes, now)
+	}
 	if err != nil {
 		return s.persistProbeFailure(ctx, account, intervalMinutes, now, reply.status, err.Error(), reply.retryAfter)
 	}
@@ -797,6 +793,26 @@ func (s *UpstreamBillingProbeService) probeLoadedAccount(ctx context.Context, ac
 	if err != nil {
 		return s.persistProbeFailure(ctx, account, intervalMinutes, now, reply.status, "invalid_response", reply.retryAfter)
 	}
+	var group BillingGroupInfo
+	if includeGroup {
+		group = upstreamBillingGroupInfo(reply.body)
+	}
+	return s.persistProbeSuccess(ctx, account, intervalMinutes, now, reply.status, data, group)
+}
+
+// persistProbeSuccess stores an OK snapshot and, when the account opted in,
+// writes the declared resolved multiplier back into accounts.rate_multiplier.
+// Both the sub2api billing endpoint and the new-api token-log adapter funnel
+// through here so range checks and write-back semantics stay identical.
+func (s *UpstreamBillingProbeService) persistProbeSuccess(
+	ctx context.Context,
+	account *Account,
+	intervalMinutes int,
+	now time.Time,
+	httpStatus int,
+	data map[string]any,
+	group BillingGroupInfo,
+) (*UpstreamBillingProbeSnapshot, error) {
 	snapshot := &UpstreamBillingProbeSnapshot{
 		Status:        UpstreamBillingProbeStatusOK,
 		Data:          data,
@@ -804,7 +820,7 @@ func (s *UpstreamBillingProbeService) probeLoadedAccount(ctx context.Context, ac
 		FreshUntil:    probeTimePtr(now.Add(2 * time.Duration(intervalMinutes) * time.Minute)),
 		LastAttemptAt: now,
 		NextProbeAt:   now.Add(nextProbeDelay(intervalMinutes, 0)),
-		HTTPStatus:    reply.status,
+		HTTPStatus:    httpStatus,
 	}
 	// 账号级值域与精度只在真要写回时才有影响：只观察上游声明、未开启同步的
 	// 账号不因声明值不适配 accounts.rate_multiplier 而被记成探测失败并进入
@@ -825,10 +841,6 @@ func (s *UpstreamBillingProbeService) probeLoadedAccount(ctx context.Context, ac
 				"current_rate_multiplier", previousRate,
 			)
 		}
-	}
-	var group BillingGroupInfo
-	if includeGroup {
-		group = upstreamBillingGroupInfo(reply.body)
 	}
 	if err := s.updateSnapshot(ctx, account, snapshot, syncRate, group); err != nil {
 		return nil, err
@@ -885,7 +897,35 @@ func (s *UpstreamBillingProbeService) persistProbeFailure(
 	if err := s.updateSnapshot(ctx, account, snapshot, nil, BillingGroupInfo{}); err != nil {
 		return nil, err
 	}
+	warnUpstreamBillingProbeStale(account, snapshot, now)
 	return snapshot, nil
+}
+
+// upstreamBillingProbeStaleAlertAfter is how long a previously working probe
+// may keep failing before every further failure is logged at warn level. A
+// failed probe never touches accounts.rate_multiplier, so the only risk of a
+// long outage is a silently frozen rate; the warn line lands in the ops system
+// log where it can be noticed.
+const upstreamBillingProbeStaleAlertAfter = 24 * time.Hour
+
+func warnUpstreamBillingProbeStale(account *Account, snapshot *UpstreamBillingProbeSnapshot, now time.Time) {
+	if account == nil || snapshot == nil || snapshot.Status != UpstreamBillingProbeStatusFailed || snapshot.ReceivedAt == nil {
+		return
+	}
+	since := now.Sub(*snapshot.ReceivedAt)
+	if since < upstreamBillingProbeStaleAlertAfter {
+		return
+	}
+	slog.Warn("upstream_billing_probe_stale_alert",
+		"source", "upstream_billing_probe",
+		"account_id", account.ID,
+		"account_name", account.Name,
+		"last_success_at", snapshot.ReceivedAt.UTC().Format(time.RFC3339),
+		"failing_for_hours", int(since.Hours()),
+		"failure_count", snapshot.FailureCount,
+		"last_error", snapshot.LastError,
+		"current_rate_multiplier", account.BillingRateMultiplier(),
+	)
 }
 
 func (s *UpstreamBillingProbeService) updateSnapshot(
@@ -1168,6 +1208,30 @@ func upstreamBillingProbeTargetIsOfficialAPI(baseURL string) bool {
 		}
 	}
 	return false
+}
+
+// upstreamBillingProbeRawBaseURL is the configured upstream base before any
+// platform default is applied (adaptive CN accounts probe the chat-protocol base).
+func upstreamBillingProbeRawBaseURL(account *Account) string {
+	baseURL := account.GetCredential("base_url")
+	if account.RoutesProtocolByInbound() && account.IsAdaptiveAPIProtocol() {
+		baseURL = account.GetCNProtocolBaseURL(APIProtocolChatCompletions)
+	}
+	return baseURL
+}
+
+// upstreamBillingProbeProxyURL never downgrades a configured but unloaded proxy to a direct request.
+func upstreamBillingProbeProxyURL(account *Account) (string, error) {
+	if account.ProxyID == nil {
+		return "", nil
+	}
+	if account.Proxy == nil {
+		return "", errors.New("proxy_unavailable")
+	}
+	if account.Proxy.ID != *account.ProxyID {
+		return "", ErrUpstreamBillingProbeIdentityChanged
+	}
+	return account.Proxy.URL(), nil
 }
 
 func upstreamBillingProbeEnabled(account *Account) bool {

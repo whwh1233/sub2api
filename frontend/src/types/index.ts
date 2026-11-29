@@ -1091,7 +1091,7 @@ export interface TempUnschedulableStatus {
 }
 
 export interface UpstreamBillingData {
-  object: 'sub2api.key_billing'
+  object: 'sub2api.key_billing' | 'newapi.token_log'
   schema_version: 1
   billing_scope: 'token'
   group_rate_multiplier: number
@@ -1105,6 +1105,9 @@ export interface UpstreamBillingData {
   effective_rate_multiplier: number
   timezone?: string
   observed_at: string
+  // Present when the rate was read from a new-api upstream's token consume logs.
+  source?: 'newapi_token_log'
+  upstream_group?: string
 }
 
 export type UpstreamBillingProbeStatus = 'ok' | 'unsupported' | 'failed'

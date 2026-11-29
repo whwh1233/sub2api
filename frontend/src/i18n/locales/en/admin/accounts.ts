@@ -360,6 +360,8 @@ export default {
         userRate: 'User rate: {value}x',
         peakRate: 'Peak: {start}-{end}, {value}x ({timezone})',
         noPeakRate: 'Peak rate: disabled',
+        newApiSource: 'Source: new-api consume logs (last charge {value})',
+        upstreamGroup: 'Upstream group: {value}',
         effectiveRate: 'Current rate: {value}x',
         updatedAt: 'Updated: {value}',
         nextProbeAt: 'Next probe: {value}',

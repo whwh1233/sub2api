@@ -29,6 +29,14 @@
             }}
           </p>
           <p>{{ t('admin.accounts.upstreamBilling.effectiveRate', { value: currentEffectiveRate ?? '-' }) }}</p>
+          <template v-if="data.source === 'newapi_token_log'">
+            <p data-testid="upstream-billing-newapi-source">
+              {{ t('admin.accounts.upstreamBilling.newApiSource', { value: formatDate(data.observed_at) }) }}
+            </p>
+            <p v-if="data.upstream_group" data-testid="upstream-billing-upstream-group">
+              {{ t('admin.accounts.upstreamBilling.upstreamGroup', { value: data.upstream_group }) }}
+            </p>
+          </template>
           <p>{{ t('admin.accounts.upstreamBilling.updatedAt', { value: formatDate(snapshot?.received_at) }) }}</p>
         </template>
         <template v-else-if="stale && lastDetectedRate != null">

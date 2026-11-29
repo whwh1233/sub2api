@@ -206,6 +206,8 @@ export default {
         userRate: '用户专属倍率：{value}x',
         peakRate: '高峰：{start}-{end}，{value}x（{timezone}）',
         noPeakRate: '高峰倍率：未启用',
+        newApiSource: '来源：new-api 扣费日志（最近一次扣费 {value}）',
+        upstreamGroup: '上游分组：{value}',
         effectiveRate: '当前倍率：{value}x',
         updatedAt: '更新时间：{value}',
         nextProbeAt: '下一次探测：{value}',

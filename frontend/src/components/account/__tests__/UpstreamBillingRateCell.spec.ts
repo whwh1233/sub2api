@@ -100,6 +100,80 @@ describe('UpstreamBillingRateCell', () => {
     )
   })
 
+  it('labels rates read from new-api consume logs with their source and upstream group', async () => {
+    const wrapper = mount(UpstreamBillingRateCell, {
+      attachTo: document.body,
+      props: {
+        account: makeAccount({
+          extra: {
+            upstream_billing_probe_enabled: true,
+            upstream_billing_probe: {
+              status: 'ok',
+              data: {
+                object: 'newapi.token_log',
+                schema_version: 1,
+                billing_scope: 'token',
+                source: 'newapi_token_log',
+                upstream_group: 'codex-pro-vip',
+                group_rate_multiplier: 0.15,
+                resolved_rate_multiplier: 0.15,
+                peak_rate_enabled: false,
+                effective_rate_multiplier: 0.15,
+                observed_at: '2026-07-13T00:20:00Z'
+              },
+              received_at: '2026-07-13T00:25:00Z',
+              fresh_until: '2026-07-14T00:00:00Z',
+              last_attempt_at: '2026-07-13T00:25:00Z',
+              next_probe_at: '2026-07-13T00:55:00Z'
+            }
+          }
+        }),
+        now: Date.now()
+      }
+    })
+
+    expect(wrapper.text()).toContain('0.15x')
+    await wrapper.get('[data-testid="upstream-billing-details"]').trigger('mouseenter')
+    await flushPromises()
+    const tooltips = document.body.querySelectorAll('[role="tooltip"]')
+    const tooltip = tooltips[tooltips.length - 1] as HTMLElement
+    expect(tooltip.querySelector('[data-testid="upstream-billing-newapi-source"]')?.textContent).toContain(
+      'admin.accounts.upstreamBilling.newApiSource:'
+    )
+    expect(tooltip.querySelector('[data-testid="upstream-billing-upstream-group"]')?.textContent).toContain(
+      'admin.accounts.upstreamBilling.upstreamGroup:codex-pro-vip'
+    )
+    wrapper.unmount()
+  })
+
+  it('does not show the new-api source line for sub2api upstreams', async () => {
+    const wrapper = mount(UpstreamBillingRateCell, {
+      attachTo: document.body,
+      props: {
+        account: makeAccount({
+          extra: {
+            upstream_billing_probe_enabled: true,
+            upstream_billing_probe: {
+              status: 'ok',
+              data: billingData,
+              received_at: '2026-07-13T00:00:00Z',
+              fresh_until: '2026-07-14T00:00:00Z',
+              last_attempt_at: '2026-07-13T00:00:00Z',
+              next_probe_at: '2026-07-13T00:30:00Z'
+            }
+          }
+        }),
+        now: Date.now()
+      }
+    })
+    await wrapper.get('[data-testid="upstream-billing-details"]').trigger('mouseenter')
+    await flushPromises()
+    const tooltips = document.body.querySelectorAll('[role="tooltip"]')
+    const tooltip = tooltips[tooltips.length - 1] as HTMLElement
+    expect(tooltip.querySelector('[data-testid="upstream-billing-newapi-source"]')).toBeNull()
+    wrapper.unmount()
+  })
+
   it('uses retained failed data only while it is still fresh', async () => {
     const account = makeAccount({
       extra: {
