@@ -20,22 +20,17 @@ backend had `server.h2c.enabled: true`), so the plain listener must accept h2c:
 
 ## 2. Shared upstream snippet (top level, after the global block)
 
+Only the ONE active slot is listed; `bluegreen-deploy.sh` rewrites this block
+(`caddy_point_to`) during a switch and reloads Caddy gracefully. No active health
+checks: an idle slot would otherwise log a failed check every interval.
+
 ```caddyfile
 (sub2api_upstream) {
-	to 127.0.0.1:8091 127.0.0.1:8092
-	lb_policy first
+	to 127.0.0.1:8091
 	lb_try_duration 30s
 	lb_try_interval 250ms
-	fail_duration 10s
-	health_uri /health
-	health_interval 2s
-	health_timeout 2s
 }
 ```
-
-`lb_policy first` sends everything to the first healthy slot. A slot that is
-draining has already closed its listener, fails health checks within ~2 s, and
-connection-refused retries move to the other slot inside `lb_try_duration`.
 
 ## 3. Public plain-HTTP listener replacing the backend's own `*:8080`
 

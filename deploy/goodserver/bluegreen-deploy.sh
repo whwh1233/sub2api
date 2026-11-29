@@ -2,8 +2,10 @@
 # bluegreen-deploy.sh — zero-downtime deploys on goodserver.
 #
 # Topology (after the one-time cut-over in docs/upgrade-plan-v0.2.26-20261129.md):
-#   Caddy :8080 (plain HTTP / h2c) and the :443 sites
-#     -> reverse_proxy 127.0.0.1:8091 127.0.0.1:8092 (lb_policy first + health checks)
+#   public :8080 -> iptables REDIRECT -> Caddy :8093 (h1/h2c); Caddy :443 sites
+#     -> snippet (sub2api_upstream) = the ONE active slot (127.0.0.1:8091 or 8092)
+#   A switch starts the idle slot, gates it, rewrites the snippet to it and
+#   reloads Caddy (graceful), then drains the old slot.
 #   systemd sub2api-slot@8091 / sub2api-slot@8092, each with its own binary in
 #     /root/sub2api/backend/slots/<port>/sub2api-linux
 #
@@ -93,7 +95,28 @@ stage_binary() {
     echo "  slot $port binary staged, SHA256 $actual"
 }
 
-# Start $1, gate it, then drain every other active slot. On gate failure stop $1.
+# Point the Caddy snippet (sub2api_upstream) at a single slot, validate, reload.
+# Caddy reloads gracefully: requests already proxied to the old slot finish there.
+caddy_point_to() {
+    local port="$1" C=/etc/caddy/Caddyfile CADDY="${CADDY_BIN:-/usr/local/lib/caddy/caddy-2.11.4}"
+    cp -a "$C" "$C.before-slot-$port-$(date +%Y%m%dT%H%M%S)"
+    python3 - "$C" "$port" <<'PY'
+import sys
+path, port = sys.argv[1], sys.argv[2]
+s = open(path).read()
+i = s.index("(sub2api_upstream) {")
+j = s.index("\n}\n", i) + 3
+block = "(sub2api_upstream) {\n\tto 127.0.0.1:%s\n\tlb_try_duration 30s\n\tlb_try_interval 250ms\n}\n" % port
+open(path + ".slot.new", "w").write(s[:i] + block + s[j:])
+PY
+    "$CADDY" validate --config "$C.slot.new" --adapter caddyfile >/dev/null 2>&1 || { rm -f "$C.slot.new"; echo "ERROR: Caddyfile validate failed" >&2; return 1; }
+    chown --reference="$C" "$C.slot.new"; chmod --reference="$C" "$C.slot.new"; mv -f "$C.slot.new" "$C"
+    systemctl reload caddy
+    echo "  Caddy now sends new requests to slot $port"
+}
+
+# Start $1, gate it, point Caddy at it, then drain every other active slot.
+# On gate failure stop $1; the active slot and Caddy stay untouched.
 switch_to() {
     local target="$1" old
     [ -x "$SLOTS_DIR/$target/sub2api-linux" ] || { echo "ERROR: slot $target has no binary" >&2; exit 1; }
@@ -103,6 +126,12 @@ switch_to() {
         systemctl stop "$(unit "$target")" || true
         exit 1
     fi
+    if ! caddy_point_to "$target"; then
+        echo "!! Caddy switch failed; stopping slot $target, active slot untouched" >&2
+        systemctl stop "$(unit "$target")" || true
+        exit 1
+    fi
+    sleep 2
     systemctl enable --quiet "$(unit "$target")"
     for old in "${PORTS[@]}"; do
         [ "$old" = "$target" ] && continue
