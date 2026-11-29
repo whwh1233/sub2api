@@ -3,14 +3,18 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+	"go.uber.org/zap"
 )
 
 const (
@@ -161,9 +165,18 @@ func (s *OpenAIGatewayService) ForwardSeedance(ctx context.Context, c *gin.Conte
 		return nil, err
 	}
 	// Do not retry ambiguous asynchronous creates: the upstream may already have
-	// accepted a billable job. Preserve native error codes and response bodies.
+	// accepted a billable job. Never pass the upstream error body through: relay
+	// errors carry our upstream balance, pre-deduct rules and relay identity.
 	if resp.StatusCode >= 300 {
-		writeGrokMediaResponse(c, resp, responseBody, s.responseHeaderFilter)
+		status, payload := sanitizeSeedanceUpstreamError(resp.StatusCode, responseBody)
+		logger.L().Warn("seedance.upstream_error",
+			zap.Int64("account_id", account.ID),
+			zap.String("endpoint", string(endpoint)),
+			zap.Int("upstream_status", resp.StatusCode),
+			zap.Int("client_status", status),
+			zap.String("upstream_body", truncateSeedanceLog(responseBody)),
+		)
+		c.Data(status, "application/json; charset=utf-8", payload)
 		return nil, fmt.Errorf("seedance upstream status %d", resp.StatusCode)
 	}
 	result := &OpenAIForwardResult{Model: model, BillingModel: model, UpstreamModel: upstreamModel, Duration: time.Since(started), ResponseHeaders: resp.Header.Clone()}
@@ -184,6 +197,113 @@ func (s *OpenAIGatewayService) ForwardSeedance(ctx context.Context, c *gin.Conte
 			result.Usage.OutputTokens = max(0, status.TotalTokens)
 		}
 	}
-	writeGrokMediaResponse(c, resp, responseBody, s.responseHeaderFilter)
+	writeGrokMediaResponse(c, resp, sanitizeSeedanceSuccessBody(responseBody), s.responseHeaderFilter)
 	return result, nil
+}
+
+// seedanceRelayOnlyFields are added by relay platforms (NewAPI and similar) on
+// top of the official Ark task object. They expose upstream pricing (for
+// example group_ratio = our upstream discount) and must never reach users.
+var seedanceRelayOnlyFields = []string{
+	"group_ratio", "model_ratio", "model_price", "completion_ratio",
+	"quota", "pre_consumed_quota", "actual_quota", "other",
+	"user_id", "token_id", "channel_id",
+}
+
+// sanitizeSeedanceSuccessBody drops relay-only billing fields from a 2xx task
+// response. Official Ark fields (id, model, status, content, usage, ...) stay.
+func sanitizeSeedanceSuccessBody(body []byte) []byte {
+	if !gjson.ValidBytes(body) || !gjson.ParseBytes(body).IsObject() {
+		return body
+	}
+	out := body
+	for _, field := range seedanceRelayOnlyFields {
+		if gjson.GetBytes(out, field).Exists() {
+			if next, err := sjson.DeleteBytes(out, field); err == nil {
+				out = next
+			}
+		}
+	}
+	return out
+}
+
+var (
+	seedanceErrorCodePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.]{0,63}$`)
+	seedanceRequestIDPattern = regexp.MustCompile(`(?i)\s*[(（]?\s*request[ _-]?id\s*[:：]\s*[A-Za-z0-9_-]+\s*[)）]?`)
+	// Messages mentioning money, quota, keys, relay software or URLs are replaced
+	// with a generic text instead of being shown to the user.
+	seedanceUnsafeMessageTerms = []string{
+		"¥", "$", "额度", "余额", "预扣", "扣费", "充值", "quota", "balance", "credit", "billing",
+		"new-api", "newapi", "one-api", "oneapi", "channel", "渠道", "分组", "group", "ratio",
+		"token", "api key", "apikey", "令牌", "http://", "https://",
+	}
+)
+
+// sanitizeSeedanceUpstreamError maps an upstream error to a client status and an
+// OpenAI-style error body without upstream-specific details.
+//   - 400/404/422 (request problems): keep the status; keep the official Ark
+//     error code and message only when the message is free of sensitive terms.
+//   - 429: busy, retry later.
+//   - 401/402/403 and others (upstream account, balance, permission) and 5xx:
+//     the user cannot fix these, so report the service as unavailable.
+func sanitizeSeedanceUpstreamError(upstreamStatus int, body []byte) (int, []byte) {
+	status := http.StatusServiceUnavailable
+	errType := "upstream_error"
+	message := "Seedance video service is temporarily unavailable, please retry later"
+	code := ""
+	switch {
+	case upstreamStatus == http.StatusBadRequest || upstreamStatus == http.StatusNotFound || upstreamStatus == http.StatusUnprocessableEntity:
+		status = upstreamStatus
+		errType = "invalid_request_error"
+		message = "Invalid Seedance request"
+		if upstreamStatus == http.StatusNotFound {
+			errType = "not_found_error"
+			message = "Seedance task not found"
+		}
+		upstreamCode := strings.TrimSpace(gjson.GetBytes(body, "error.code").String())
+		upstreamMessage := strings.TrimSpace(gjson.GetBytes(body, "error.message").String())
+		upstreamMessage = strings.TrimSpace(seedanceRequestIDPattern.ReplaceAllString(upstreamMessage, ""))
+		if upstreamMessage != "" && seedanceMessageIsSafe(upstreamMessage) {
+			message = upstreamMessage
+			if seedanceErrorCodePattern.MatchString(upstreamCode) {
+				code = upstreamCode
+			}
+		}
+	case upstreamStatus == http.StatusTooManyRequests:
+		status = http.StatusTooManyRequests
+		errType = "rate_limit_error"
+		message = "Seedance video service is busy, please retry later"
+	case upstreamStatus >= 500:
+		status = http.StatusBadGateway
+	}
+	errObj := map[string]any{"message": message, "type": errType}
+	if code != "" {
+		errObj["code"] = code
+	}
+	payload, err := json.Marshal(map[string]any{"error": errObj})
+	if err != nil {
+		payload = []byte(`{"error":{"message":"Seedance video service is temporarily unavailable, please retry later","type":"upstream_error"}}`)
+	}
+	return status, payload
+}
+
+func seedanceMessageIsSafe(message string) bool {
+	if len(message) > 500 {
+		return false
+	}
+	lower := strings.ToLower(message)
+	for _, term := range seedanceUnsafeMessageTerms {
+		if strings.Contains(lower, term) {
+			return false
+		}
+	}
+	return true
+}
+
+func truncateSeedanceLog(body []byte) string {
+	const limit = 2048
+	if len(body) > limit {
+		return string(body[:limit]) + "...(truncated)"
+	}
+	return string(body)
 }

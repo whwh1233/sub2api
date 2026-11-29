@@ -99,7 +99,7 @@ func TestSeedanceValidationAndCapability(t *testing.T) {
 	require.False(t, a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilitySeedance))
 }
 
-func TestSeedancePreservesUpstreamErrorsWithoutRetry(t *testing.T) {
+func TestSeedanceSanitizesUpstreamErrorsWithoutRetry(t *testing.T) {
 	upstream := &grokMediaContentUpstreamStub{response: grokMediaContentStatusResponse(`{"error":{"code":"QuotaExceeded","message":"quota exhausted"}}`)}
 	upstream.response.StatusCode = 429
 	svc := &OpenAIGatewayService{httpUpstream: upstream}
@@ -107,6 +107,8 @@ func TestSeedancePreservesUpstreamErrorsWithoutRetry(t *testing.T) {
 	_, err := svc.ForwardSeedance(context.Background(), c, seedanceTestAccount(), SeedanceEndpointCreate, "", []byte(`{"model":"video","content":[{"type":"text","text":"waves"}]}`))
 	require.Error(t, err)
 	require.Equal(t, 429, w.Code)
-	require.Contains(t, w.Body.String(), "QuotaExceeded")
+	require.NotContains(t, w.Body.String(), "QuotaExceeded")
+	require.NotContains(t, w.Body.String(), "quota exhausted")
+	require.Contains(t, w.Body.String(), "rate_limit_error")
 	require.Len(t, upstream.requests, 1)
 }
