@@ -1,0 +1,152 @@
+//go:build unit
+
+package handler
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	middleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+type seedanceHandlerRepo struct {
+	mu         sync.Mutex
+	reserveErr error
+	reserved   []service.SeedanceHoldCommand
+	finalized  []service.SeedanceFinalizeCommand
+	tasks      []*service.SeedanceTask
+}
+
+func (r *seedanceHandlerRepo) CreateSeedanceTask(_ context.Context, t *service.SeedanceTask) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t.ID = int64(len(r.tasks) + 1)
+	r.tasks = append(r.tasks, t)
+	return nil
+}
+
+func (r *seedanceHandlerRepo) GetSeedanceTaskByKey(_ context.Context, key string) (*service.SeedanceTask, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, t := range r.tasks {
+		if t.TaskKey == key {
+			return t, nil
+		}
+	}
+	return nil, nil
+}
+
+func (r *seedanceHandlerRepo) ClaimDueSeedanceTasks(context.Context, time.Time, int, time.Duration) ([]*service.SeedanceTask, error) {
+	return nil, nil
+}
+
+func (r *seedanceHandlerRepo) UpdateSeedanceTaskPoll(context.Context, int64, time.Time, int, string) error {
+	return nil
+}
+
+func (r *seedanceHandlerRepo) ReserveSeedanceHold(_ context.Context, cmd *service.SeedanceHoldCommand) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reserveErr != nil {
+		return r.reserveErr
+	}
+	r.reserved = append(r.reserved, *cmd)
+	return nil
+}
+
+func (r *seedanceHandlerRepo) FinalizeSeedanceHold(_ context.Context, cmd *service.SeedanceFinalizeCommand) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.finalized = append(r.finalized, *cmd)
+	return true, nil
+}
+
+func newSeedanceBillingHandler(t *testing.T) (*OpenAIGatewayHandler, *seedanceHandlerRepo, *grokMediaSlotUpstream) {
+	t.Helper()
+	h, _, _, upstream := newGrokMediaSlotHandler(t, false, false, service.PlatformOpenAI)
+	repo := &seedanceHandlerRepo{}
+	svc := service.NewSeedanceBillingService(h.gatewayService, repo, nil, nil, &config.Config{})
+	svc.SetTokenPricer(func(_ context.Context, _ *service.APIKey, model string, tokens int) (float64, error) {
+		if model == "doubao-seedance" {
+			return float64(tokens) * 40e-6, nil
+		}
+		return 0, service.ErrSeedanceHoldUnpriced
+	})
+	h.gatewayService.SetSeedanceBilling(svc)
+	return h, repo, upstream
+}
+
+func seedanceCreateContext(body string) (*gin.Context, *httptest.ResponseRecorder) {
+	c, w := grokMediaSlotContext(context.Background(), true)
+	key, _ := middleware.GetAPIKeyFromContext(c)
+	key.Group.Platform = service.PlatformOpenAI
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v3/contents/generations/tasks", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	return c, w
+}
+
+const seedanceCreateBody = `{"model":"doubao-seedance","resolution":"720p","duration":4,"callback_url":"https://client/cb","content":[{"type":"text","text":"waves"}]}`
+
+func TestSeedanceCreateHoldsAndRegistersTask(t *testing.T) {
+	h, repo, upstream := newSeedanceBillingHandler(t)
+	var forwarded string
+	upstream.call = func(req *http.Request, _ int64) (*http.Response, error) {
+		b, _ := io.ReadAll(req.Body)
+		forwarded = string(b)
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"task-ark"}`))}, nil
+	}
+	c, w := seedanceCreateContext(seedanceCreateBody)
+	h.SeedanceTasks(c)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	require.Len(t, repo.reserved, 1)
+	require.InDelta(t, 4*21000*40e-6*1.1, repo.reserved[0].Amount, 1e-9)
+	require.Len(t, repo.tasks, 1)
+	require.Equal(t, "seedance:task-ark", repo.tasks[0].TaskKey)
+	require.Equal(t, repo.reserved[0].HoldID, repo.tasks[0].HoldID)
+	require.Empty(t, repo.finalized, "registered hold stays frozen until settlement")
+	require.NotContains(t, forwarded, "callback_url", "client callbacks are never forwarded upstream")
+}
+
+func TestSeedanceCreateRejectsInsufficientBalanceWithoutForwarding(t *testing.T) {
+	h, repo, upstream := newSeedanceBillingHandler(t)
+	repo.reserveErr = service.ErrInsufficientBalance
+	c, w := seedanceCreateContext(seedanceCreateBody)
+	h.SeedanceTasks(c)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	require.Zero(t, upstream.calls, "nothing forwarded when the hold is rejected")
+	require.Empty(t, repo.tasks)
+}
+
+func TestSeedanceCreateRejectsUnpricedModel(t *testing.T) {
+	h, _, upstream := newSeedanceBillingHandler(t)
+	c, w := seedanceCreateContext(`{"model":"unpriced","content":[{"type":"text","text":"x"}]}`)
+	h.SeedanceTasks(c)
+	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
+	require.Zero(t, upstream.calls)
+}
+
+func TestSeedanceCreateReleasesHoldOnUpstreamError(t *testing.T) {
+	h, repo, upstream := newSeedanceBillingHandler(t)
+	upstream.call = func(*http.Request, int64) (*http.Response, error) {
+		return &http.Response{StatusCode: 400, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"InvalidParameter"}}`))}, nil
+	}
+	c, w := seedanceCreateContext(seedanceCreateBody)
+	h.SeedanceTasks(c)
+	require.Equal(t, 400, w.Code, w.Body.String())
+	require.Len(t, repo.reserved, 1)
+	require.Len(t, repo.finalized, 1)
+	require.Equal(t, service.SeedanceHoldOpRelease, repo.finalized[0].Op)
+	require.Equal(t, repo.reserved[0].HoldID, repo.finalized[0].HoldID)
+	require.Equal(t, repo.reserved[0].Amount, repo.finalized[0].Amount)
+	require.Empty(t, repo.tasks)
+}

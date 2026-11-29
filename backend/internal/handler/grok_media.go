@@ -185,6 +185,34 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	}
 	defer inflightDone()
 
+	// Seedance (balance mode): freeze the estimate before forwarding, like the
+	// upstream NewAPI flow. Released unless the accepted task gets registered.
+	seedanceBilling := h.gatewayService.SeedanceBilling()
+	var seedanceHold *service.SeedanceHold
+	seedanceHoldCommitted := false
+	if endpoint == service.SeedanceEndpointCreate && seedanceBilling.AppliesTo(apiKey, subscription) {
+		hold, holdErr := seedanceBilling.ReserveCreateHold(c.Request.Context(), apiKey, requestInfo)
+		if holdErr != nil {
+			reqLog.Info("grok_media.seedance_hold_rejected", zap.Error(holdErr))
+			if errors.Is(holdErr, service.ErrSeedanceHoldUnpriced) {
+				h.errorResponse(c, http.StatusForbidden, "billing_error", "Seedance pricing is not configured for this model")
+				return
+			}
+			status, code, message, retryAfter := billingErrorDetails(holdErr)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.errorResponse(c, status, code, message)
+			return
+		}
+		seedanceHold = hold
+		defer func() {
+			if !seedanceHoldCommitted {
+				seedanceBilling.ReleaseUncommittedHold(c.Request.Context(), seedanceHold)
+			}
+		}()
+	}
+
 	sessionSeed := body
 	if len(sessionSeed) == 0 && strings.TrimSpace(requestID) != "" {
 		sessionSeed = []byte(requestID)
@@ -481,6 +509,19 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		}
 
 		h.gatewayService.ReportOpenAIAccountScheduleResult(account, grokMediaScheduleModel(account, routingModel, result), true, nil)
+		if seedanceHold != nil && strings.TrimSpace(result.ResponseID) != "" {
+			if regErr := seedanceBilling.RegisterTask(requestCtx, seedanceHold, result.ResponseID, apiKey, account,
+				requestModel, result.UpstreamModel, clientRequestedModel(c, requestModel)); regErr != nil {
+				// The hold is refunded by the deferred release; legacy poll billing below still applies.
+				reqLog.Error("grok_media.seedance_task_register_failed",
+					zap.Int64("account_id", account.ID),
+					zap.String("request_id", result.ResponseID),
+					zap.Error(regErr),
+				)
+			} else {
+				seedanceHoldCommitted = true
+			}
+		}
 		if isGrokVideoCreateEndpoint(endpoint) && strings.TrimSpace(result.ResponseID) != "" {
 			if err := h.gatewayService.BindGrokMediaVideoRequestAccount(
 				requestCtx, apiKey.GroupID, result.ResponseID, subject.UserID, apiKey.ID, account.ID,
@@ -524,7 +565,9 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		// Status poll OR content download can observe official done+video.url.
 		// Both paths share the same claim key so the customer is charged once.
 		if endpoint == service.SeedanceEndpointStatus {
-			if billResult := prepareSeedanceCompletionBilling(requestCtx, h, apiKey, subject, requestID, result); billResult != nil {
+			if seedanceBilling.ObserveStatus(requestCtx, requestID, subject.UserID, apiKey.ID, result.SeedanceStatus) {
+				// Hold-and-settle task: billed by the Seedance billing service, never per poll.
+			} else if billResult := prepareSeedanceCompletionBilling(requestCtx, h, apiKey, subject, requestID, result); billResult != nil {
 				recordGrokMediaUsage(c, h, reqLog, apiKey, subject, subscription, account, billResult, billResult.Model, body, requestID)
 			}
 		} else if endpoint == service.GrokMediaEndpointVideoStatus || endpoint == service.GrokMediaEndpointVideoContent {

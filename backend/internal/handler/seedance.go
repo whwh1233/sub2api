@@ -55,6 +55,12 @@ func prepareSeedanceCompletionBilling(ctx context.Context, h *OpenAIGatewayHandl
 	merged := *result
 	merged.Model = pending.Model
 	merged.BillingModel = firstNonEmptyString(pending.BillingModel, pending.Model)
+	if result.SeedanceStatus != nil {
+		// Price by the resolution actually produced, not by the requested model name.
+		if billingModel, ok := h.gatewayService.ResolveSeedanceBillingModel(ctx, key, firstNonEmptyString(pending.Model, merged.BillingModel), result.SeedanceStatus.Resolution); ok {
+			merged.BillingModel = billingModel
+		}
+	}
 	merged.UpstreamModel = firstNonEmptyString(pending.UpstreamModel, result.UpstreamModel)
 	merged.RequestID = service.StableGrokVideoBillingRequestID(taskID)
 	merged.ResponseID = taskID

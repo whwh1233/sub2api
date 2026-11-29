@@ -48,10 +48,37 @@ func ParseSeedanceRequest(body []byte) (GrokMediaRequestInfo, error) {
 			texts = append(texts, item.Get("text").String())
 		case "image_url":
 			info.InputImageURLs = append(info.InputImageURLs, item.Get("image_url.url").String())
+		case "video_url":
+			info.HasVideoInput = true
 		}
 	}
 	info.Prompt = strings.Join(texts, "\n")
+	flagResolution, flagDuration, flagDurationSet := parseSeedanceTextFlags(info.Prompt)
+	info.Resolution = normalizeSeedanceResolution(gjson.GetBytes(body, "resolution").String())
+	if info.Resolution == "" {
+		info.Resolution = flagResolution
+	}
+	if duration := gjson.GetBytes(body, "duration"); duration.Exists() {
+		info.DurationSet = true
+		if duration.Type == gjson.Number {
+			info.DurationSeconds = int(duration.Int())
+		} else {
+			info.DurationSeconds = -1 // invalid/auto: estimate with the maximum
+		}
+	} else if flagDurationSet {
+		info.DurationSet = true
+		info.DurationSeconds = flagDuration
+	}
 	return info, nil
+}
+
+// stripSeedanceCallback removes client callback URLs: Ark would otherwise call
+// the client directly with upstream task details, bypassing the gateway.
+func stripSeedanceCallback(body []byte) ([]byte, error) {
+	if !gjson.GetBytes(body, "callback_url").Exists() {
+		return body, nil
+	}
+	return sjson.DeleteBytes(body, "callback_url")
 }
 
 func buildSeedanceURL(base string, endpoint GrokMediaEndpoint, taskID string) (string, error) {
@@ -95,6 +122,10 @@ func (s *OpenAIGatewayService) ForwardSeedance(ctx context.Context, c *gin.Conte
 		model = info.Model
 		upstreamModel = account.GetMappedModel(model)
 		body, err = sjson.SetBytes(body, "model", upstreamModel)
+		if err != nil {
+			return nil, err
+		}
+		body, err = stripSeedanceCallback(body)
 		if err != nil {
 			return nil, err
 		}
@@ -145,9 +176,12 @@ func (s *OpenAIGatewayService) ForwardSeedance(ctx context.Context, c *gin.Conte
 	}
 	if endpoint == SeedanceEndpointStatus {
 		result.ResponseID = taskID
-		result.UpstreamModel = gjson.GetBytes(responseBody, "model").String()
-		if gjson.GetBytes(responseBody, "status").String() == "succeeded" {
-			result.Usage.OutputTokens = max(0, int(gjson.GetBytes(responseBody, "usage.completion_tokens").Int()))
+		status := ParseSeedanceStatus(responseBody)
+		result.UpstreamModel = status.Model
+		result.SeedanceStatus = &status
+		if SeedanceTerminalSuccess(status.Status) {
+			// Ark bills total tokens (video edits include input video tokens).
+			result.Usage.OutputTokens = max(0, status.TotalTokens)
 		}
 	}
 	writeGrokMediaResponse(c, resp, responseBody, s.responseHeaderFilter)

@@ -105,6 +105,21 @@ func ProvideBatchImageModelPricingResolver(resolver *ModelPricingResolver) *Batc
 	return &BatchImageModelPricingResolver{Resolver: resolver}
 }
 
+// ProvideSeedanceBillingService attaches Seedance hold-and-settle billing to the
+// OpenAI gateway and starts its status poller (skipped for local validation).
+func ProvideSeedanceBillingService(
+	gateway *OpenAIGatewayService,
+	repo SeedanceTaskRepository,
+	apiKeyService *APIKeyService,
+	billingCache *BillingCacheService,
+	cfg *config.Config,
+) *SeedanceBillingService {
+	svc := NewSeedanceBillingService(gateway, repo, apiKeyService, billingCache, cfg)
+	gateway.SetSeedanceBilling(svc)
+	startBackgroundWorker(svc.Start)
+	return svc
+}
+
 func ProvideBatchImageCleanupService(repo BatchImageRepository, accountRepo AccountRepository, cfg *config.Config) *BatchImageCleanupService {
 	svc := NewBatchImageCleanupService(repo, accountRepo, cfg)
 	startBackgroundWorker(svc.Start)
@@ -900,6 +915,7 @@ var ProviderSet = wire.NewSet(
 	NewBatchImagePublicService,
 	NewBatchImageDownloadService,
 	ProvideBatchImageCleanupService,
+	ProvideSeedanceBillingService,
 	ProvideBatchImageWorkerRuntime,
 	wire.Bind(new(AccountRuntimeBlocker), new(*OpenAIGatewayService)),
 	NewOAuthService,

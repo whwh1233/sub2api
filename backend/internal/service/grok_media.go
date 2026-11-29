@@ -74,10 +74,14 @@ type GrokMediaRequestInfo struct {
 	ImageResolution string
 	Resolution      string
 	DurationSeconds int
-	InputImageURLs  []string
-	MaskImageURL    string
-	Uploads         []OpenAIImagesUpload
-	MaskUpload      *OpenAIImagesUpload
+	// DurationSet reports whether the request specified a duration (Seedance).
+	DurationSet bool
+	// HasVideoInput reports reference/edit video content (Seedance).
+	HasVideoInput  bool
+	InputImageURLs []string
+	MaskImageURL   string
+	Uploads        []OpenAIImagesUpload
+	MaskUpload     *OpenAIImagesUpload
 }
 
 func (r GrokMediaRequestInfo) ModerationBody() []byte {
