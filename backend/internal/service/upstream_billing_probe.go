@@ -104,6 +104,10 @@ const (
 type UpstreamBillingProbeSettings struct {
 	Enabled         bool `json:"enabled"`
 	IntervalMinutes int  `json:"interval_minutes"`
+	// NameSuffixEnabled appends "| <rate>x | 7天 ±¥<profit>" to probed
+	// account names after every probe. Defaults to true; stored settings
+	// written before this field existed decode over the default.
+	NameSuffixEnabled bool `json:"name_suffix_enabled"`
 }
 
 // UpstreamBillingProbeSnapshot is persisted in accounts.extra. Data is kept as
@@ -229,7 +233,7 @@ func (s *SettingService) SetUpstreamBillingProbeSettings(ctx context.Context, se
 }
 
 func defaultUpstreamBillingProbeSettings() *UpstreamBillingProbeSettings {
-	return &UpstreamBillingProbeSettings{Enabled: true, IntervalMinutes: upstreamBillingProbeDefaultIntervalMinutes}
+	return &UpstreamBillingProbeSettings{Enabled: true, IntervalMinutes: upstreamBillingProbeDefaultIntervalMinutes, NameSuffixEnabled: true}
 }
 
 func normalizeUpstreamBillingProbeSettings(settings *UpstreamBillingProbeSettings) {
@@ -513,7 +517,9 @@ func (s *UpstreamBillingProbeService) probeAccountWithMode(ctx context.Context, 
 				return nil, nil
 			}
 		}
-		return s.probeLoadedAccount(ctx, account, intervalMinutes)
+		snapshot, probeErr := s.probeLoadedAccount(ctx, account, intervalMinutes)
+		s.refreshAccountNameSuffix(ctx, accountID)
+		return snapshot, probeErr
 	})
 	if err != nil {
 		return nil, err

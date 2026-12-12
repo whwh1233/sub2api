@@ -434,6 +434,8 @@ type CreateAccountInput struct {
 	AutoPauseOnExpired *bool
 	ProbeEnabled       *bool
 	GroupSyncEnabled   *bool
+	// RateSyncEnabled defaults to true when the account is probed; send false to opt out.
+	RateSyncEnabled *bool
 	// SkipDefaultGroupBind prevents auto-binding to platform default group when GroupIDs is empty.
 	SkipDefaultGroupBind bool
 	// SkipMixedChannelCheck skips the mixed channel risk check when binding groups.

@@ -501,6 +501,8 @@ export default {
         enabledHint: 'When enabled, scheduled detection runs only for accounts that also enable automatic detection. Disabling stops all scheduled detection; manual detection remains available.',
         intervalMinutes: 'Detection interval (minutes)',
         intervalHint: 'Range: 5–1440 minutes. A successful result remains valid for two detection intervals.',
+        nameSuffix: 'Show rate and profit after account names',
+        nameSuffixHint: 'After every probe the account name becomes "name | <rate>x | 7天 ±¥<profit>" (profit = last 7 days user charges minus account cost); a rate typed at the end of the name is removed. Turning this off removes the suffix on the next probe.',
         saved: 'Upstream rate auto detection settings saved',
         saveFailed: 'Failed to save upstream rate auto detection settings'
       },

@@ -1217,7 +1217,7 @@
           <div>
             <label class="input-label mb-0">{{ t('admin.accounts.upstreamBilling.autoProbe') }}</label>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.upstreamBilling.autoProbeHint') }}
+              {{ t('admin.accounts.upstreamBilling.createAutoProbeHint') }}
             </p>
           </div>
           <Toggle
@@ -1583,7 +1583,7 @@
           <div>
             <label class="input-label mb-0">{{ t('admin.accounts.upstreamBilling.autoProbe') }}</label>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.upstreamBilling.autoProbeHint') }}
+              {{ t('admin.accounts.upstreamBilling.createAutoProbeHint') }}
             </p>
           </div>
           <Toggle

@@ -35,7 +35,14 @@ func (h *AccountHandler) UpdateUpstreamBillingProbeSettings(c *gin.Context) {
 		response.ErrorFrom(c, service.ErrUpstreamBillingProbeUnavailable)
 		return
 	}
-	var req service.UpstreamBillingProbeSettings
+	// Start from the stored settings so fields omitted by older clients keep
+	// their current value instead of resetting to the zero value.
+	current, err := h.upstreamBillingProbe.GetSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	req := *current
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return

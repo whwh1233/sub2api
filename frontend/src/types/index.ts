@@ -1130,6 +1130,8 @@ export interface UpstreamBillingProbeSnapshot {
 export interface UpstreamBillingProbeSettings {
   enabled: boolean
   interval_minutes: number
+  /** Append "| <rate>x | 7天 ±¥<profit>" to probed account names. */
+  name_suffix_enabled: boolean
 }
 
 export interface UpstreamBillingProbeResult {

@@ -1432,6 +1432,7 @@ describe("admin SettingsView payment visible method controls", () => {
     getUpstreamBillingProbeSettings.mockResolvedValueOnce({
       enabled: false,
       interval_minutes: 45,
+      name_suffix_enabled: true,
     });
 
     const wrapper = mountView();
@@ -1450,12 +1451,18 @@ describe("admin SettingsView payment visible method controls", () => {
 
     await card.get('[data-testid="upstream-billing-probe-enabled"]').setValue(true);
     await card.get('[data-testid="upstream-billing-probe-interval"]').setValue(60);
+    expect(
+      (card.get('[data-testid="upstream-billing-probe-name-suffix"]').element as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+    await card.get('[data-testid="upstream-billing-probe-name-suffix"]').setValue(false);
     await card.get('[data-testid="upstream-billing-probe-save"]').trigger("click");
     await flushPromises();
 
     expect(updateUpstreamBillingProbeSettings).toHaveBeenCalledWith({
       enabled: true,
       interval_minutes: 60,
+      name_suffix_enabled: false,
     });
     expect(showSuccess).toHaveBeenCalledWith("上游倍率自动探测设置已保存");
   });

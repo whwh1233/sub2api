@@ -4769,6 +4769,25 @@
                 </div>
 
                 <div
+                  v-if="upstreamBillingProbeForm.enabled"
+                  class="flex items-center justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
+                >
+                  <div>
+                    <label class="font-medium text-gray-900 dark:text-white">
+                      {{ t("admin.settings.upstreamBillingProbe.nameSuffix") }}
+                    </label>
+                    <p class="text-sm text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.upstreamBillingProbe.nameSuffixHint") }}
+                    </p>
+                  </div>
+                  <Toggle
+                    v-model="upstreamBillingProbeForm.name_suffix_enabled"
+                    :aria-label="t('admin.settings.upstreamBillingProbe.nameSuffix')"
+                    data-testid="upstream-billing-probe-name-suffix"
+                  />
+                </div>
+
+                <div
                   class="flex justify-end border-t border-gray-100 pt-4 dark:border-dark-700"
                 >
                   <button
@@ -9158,6 +9177,7 @@ const upstreamBillingProbeSaving = ref(false);
 const upstreamBillingProbeForm = reactive({
   enabled: true,
   interval_minutes: 30,
+  name_suffix_enabled: true,
 });
 
 const ollamaCloudUsageLoading = ref(true);

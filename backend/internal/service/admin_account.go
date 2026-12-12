@@ -447,7 +447,20 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	if groupSync && input.ProbeEnabled != nil && !*input.ProbeEnabled {
 		return nil, ErrUpstreamBillingGroupSyncRequiresProbe
 	}
-	if groupSync || (input.ProbeEnabled != nil && *input.ProbeEnabled) {
+	explicitRateSync := input.RateSyncEnabled != nil && *input.RateSyncEnabled
+	if explicitRateSync && input.ProbeEnabled != nil && !*input.ProbeEnabled {
+		return nil, infraerrors.BadRequest(
+			"UPSTREAM_BILLING_RATE_SYNC_REQUIRES_PROBE",
+			"upstream billing rate sync requires upstream billing probe",
+		)
+	}
+	// Probe and rate sync default to on for every probe-eligible account so a
+	// new upstream starts with an accurate cost multiplier. Callers opt out by
+	// sending false explicitly; ineligible accounts are silently skipped unless
+	// the caller explicitly asked for probing.
+	explicitProbe := groupSync || explicitRateSync || (input.ProbeEnabled != nil && *input.ProbeEnabled)
+	defaultProbe := input.ProbeEnabled == nil && isUpstreamBillingProbeAccount(account)
+	if explicitProbe || defaultProbe {
 		if !isUpstreamBillingProbeAccount(account) {
 			return nil, ErrUpstreamBillingProbeAccountInvalid
 		}
@@ -457,6 +470,9 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 		account.Extra[UpstreamBillingProbeEnabledExtraKey] = true
 		if groupSync {
 			account.Extra[UpstreamBillingGroupSyncEnabledExtraKey] = true
+		}
+		if input.RateSyncEnabled == nil || *input.RateSyncEnabled {
+			account.Extra[UpstreamBillingRateSyncEnabledExtraKey] = true
 		}
 	}
 	// 预计算固定时间重置的下次重置时间

@@ -114,6 +114,8 @@ func TestUpdateAccountRoutesRateIntentThroughAtomicBillingUpdater(t *testing.T) 
 func TestCreateAccountDropsManagedUpstreamBillingProbeState(t *testing.T) {
 	repo := &upstreamBillingProbeAccountRepo{}
 	svc := &adminServiceImpl{accountRepo: repo}
+	// Opt out explicitly: forged extra keys must never turn the probe on.
+	probeDisabled := false
 
 	created, err := svc.CreateAccount(context.Background(), &CreateAccountInput{
 		Name:                 "upstream",
@@ -121,6 +123,7 @@ func TestCreateAccountDropsManagedUpstreamBillingProbeState(t *testing.T) {
 		Type:                 AccountTypeAPIKey,
 		Credentials:          map[string]any{"api_key": "sk-test"},
 		SkipDefaultGroupBind: true,
+		ProbeEnabled:         &probeDisabled,
 		Extra: map[string]any{
 			UpstreamBillingProbeEnabledExtraKey:    true,
 			UpstreamBillingRateSyncEnabledExtraKey: true,
@@ -923,11 +926,41 @@ func TestCreateAccountGroupSyncIsExplicitAndEnablesOnlyTheProbe(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, upstreamBillingProbeEnabled(account))
 	require.Equal(t, true, account.Extra[UpstreamBillingGroupSyncEnabledExtraKey])
+	// Rate sync now defaults on together with the probe; false opts out.
+	require.True(t, upstreamBillingRateSyncEnabled(account))
+	input.RateSyncEnabled = &disabled
+	account, err = buildAccountForCreate(input, nil)
+	require.NoError(t, err)
 	require.False(t, upstreamBillingRateSyncEnabled(account))
+	input.RateSyncEnabled = nil
 	copyExtra, err := duplicateAccountExtra(account.Extra)
 	require.NoError(t, err)
 	require.NotContains(t, copyExtra, UpstreamBillingGroupSyncEnabledExtraKey)
 	input.ProbeEnabled = &disabled
 	_, err = buildAccountForCreate(input, nil)
 	require.ErrorIs(t, err, ErrUpstreamBillingGroupSyncRequiresProbe)
+}
+
+func TestCreateAccountDefaultsProbeAndRateSyncOn(t *testing.T) {
+	disabled := false
+	input := &CreateAccountInput{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	account, err := buildAccountForCreate(input, nil)
+	require.NoError(t, err)
+	require.True(t, upstreamBillingProbeEnabled(account))
+	require.True(t, upstreamBillingRateSyncEnabled(account))
+
+	input.ProbeEnabled = &disabled
+	account, err = buildAccountForCreate(input, nil)
+	require.NoError(t, err)
+	require.False(t, upstreamBillingProbeEnabled(account))
+	require.False(t, upstreamBillingRateSyncEnabled(account))
+
+	enabled := true
+	input.RateSyncEnabled = &enabled
+	_, err = buildAccountForCreate(input, nil)
+	require.Error(t, err)
+
+	oauth, err := buildAccountForCreate(&CreateAccountInput{Platform: PlatformOpenAI, Type: AccountTypeOAuth}, nil)
+	require.NoError(t, err)
+	require.False(t, upstreamBillingProbeEnabled(oauth))
 }
