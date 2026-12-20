@@ -114,6 +114,9 @@ func RegisterAdminRoutes(
 		// 定时测试计划
 		registerScheduledTestRoutes(admin, h)
 
+		// 智商测试（仅管理员）
+		registerIQTestRoutes(admin, h)
+
 		// 渠道管理
 		registerChannelRoutes(admin, h)
 
@@ -767,6 +770,21 @@ func registerScheduledTestRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	}
 	// Nested under accounts
 	admin.GET("/accounts/:id/scheduled-test-plans", h.Admin.ScheduledTest.ListByAccount)
+}
+
+func registerIQTestRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	if h.Admin == nil || h.Admin.IQTest == nil {
+		return
+	}
+	iq := admin.Group("/iq-test")
+	{
+		iq.GET("/state", h.Admin.IQTest.GetState)
+		iq.PUT("/config", h.Admin.IQTest.UpdateConfig)
+		iq.GET("/runs", h.Admin.IQTest.ListRuns)
+		iq.GET("/runs/:id", h.Admin.IQTest.GetRun)
+		iq.POST("/run", h.Admin.IQTest.TriggerNow)
+		iq.DELETE("/runs/:id", h.Admin.IQTest.DeleteRun)
+	}
 }
 
 func registerErrorPassthroughRoutes(admin *gin.RouterGroup, h *handler.Handlers) {

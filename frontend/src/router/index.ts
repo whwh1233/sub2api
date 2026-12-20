@@ -574,6 +574,17 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/iq-test',
+    name: 'AdminIQTest',
+    component: () => import('@/views/admin/IQTestView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: '智商测试',
+      titleKey: 'nav.iqTest'
+    }
+  },
+  {
     path: '/monitor',
     name: 'ChannelStatus',
     component: () => import('@/views/user/ChannelStatusView.vue'),

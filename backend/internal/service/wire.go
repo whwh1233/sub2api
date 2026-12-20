@@ -695,6 +695,18 @@ func ProvideScheduledTestRunnerService(
 	return svc
 }
 
+// ProvideIQTestService creates and starts IQTestService.
+func ProvideIQTestService(
+	repo IQTestRepository,
+	groupRepo GroupRepository,
+	accountRepo AccountRepository,
+	accountTestSvc *AccountTestService,
+) *IQTestService {
+	svc := NewIQTestService(repo, groupRepo, accountRepo, accountTestSvc)
+	startBackgroundWorker(svc.Start)
+	return svc
+}
+
 // ProvideOpsScheduledReportService creates and starts OpsScheduledReportService.
 func ProvideOpsScheduledReportService(
 	opsService *OpsService,
@@ -1001,6 +1013,7 @@ var ProviderSet = wire.NewSet(
 	ProvideIdempotencyCleanupService,
 	ProvideScheduledTestService,
 	ProvideScheduledTestRunnerService,
+	ProvideIQTestService,
 	NewGroupCapacityService,
 	NewChannelService,
 	wire.Bind(new(ChannelCacheInvalidator), new(*ChannelService)),
