@@ -315,7 +315,7 @@ func (s *OpenAIGatewayService) seedanceTokenCost(ctx context.Context, apiKey *AP
 	}
 	now := time.Now()
 	multiplier, _ = computePeakAwareMultipliers(apiKey, multiplier, now)
-	cost, err := s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, model, multiplier, now, UsageTokens{OutputTokens: tokens}, "", "", nil, false)
+	cost, err := s.calculateOpenAIRecordUsageTokenCost(ctx, apiKey, model, multiplier, now, UsageTokens{OutputTokens: tokens}, 0, false, "", "", nil, false)
 	if err != nil {
 		return 0, 0, err
 	}
