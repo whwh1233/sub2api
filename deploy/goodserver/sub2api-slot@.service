@@ -28,9 +28,13 @@ Environment=GIN_MODE=release
 Environment=TMPDIR=/var/tmp/sub2api
 Environment=SERVER_HOST=127.0.0.1
 Environment=SERVER_PORT=%i
+# Keep single-process mode per systemd blue-green slot (v0.2.31+ defaults to
+# Supervisor+Worker on Unix, which would nest inside Caddy's dual-slot setup).
+Environment=SUB2API_NO_SUPERVISOR=1
 # Let in-flight streaming requests finish after the listener closes. Caddy
 # sends new requests to the other slot meanwhile. Keep TimeoutStopSec larger.
 Environment=SERVER_SHUTDOWN_TIMEOUT=600
+Environment=SERVER_SHUTDOWN_TIMEOUT_SECONDS=600
 KillSignal=SIGTERM
 TimeoutStopSec=660
 
